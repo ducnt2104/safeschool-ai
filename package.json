@@ -1,7 +1,7 @@
 {
   "name": "safeschool-ai",
-  "version": "1.0.0",
-  "description": "SafeSchool AI (Lá chắn Số Học đường) - Nền tảng AI phát hiện sớm bắt nạt trực tuyến, sơ cứu tâm lý và tư vấn học đường ẩn danh cho học sinh THPT",
+  "version": "2.0.0",
+  "description": "SafeSchool AI (Lá chắn Số Học đường) - Nền tảng AI phát hiện sớm bắt nạt trực tuyến, Local OCR, sơ cứu tâm lý 24/7 và tư vấn học đường ẩn danh RBAC với MongoDB",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -16,6 +16,8 @@
   "keywords": [
     "safeschool",
     "cyberbullying",
+    "mongodb",
+    "tesseract-ocr",
     "gemini",
     "school-counseling",
     "vietnam",
@@ -24,12 +26,19 @@
   "license": "MIT",
   "dependencies": {
     "@google/genai": "^3.3.0",
-    "better-sqlite3": "^13.1.1",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "@tesseract.js-data/vie": "^1.0.0",
+    "bcryptjs": "^3.0.3",
     "chart.js": "^4.4.8",
     "compression": "^1.8.2",
+    "cookie-parser": "^1.4.7",
     "dotenv": "^16.4.7",
     "express": "^5.1.0",
+    "jsonwebtoken": "^9.0.3",
     "lucide": "^0.511.0",
+    "mongoose": "^9.13.6",
+    "sharp": "^0.35.6",
+    "tesseract.js": "^7.0.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {

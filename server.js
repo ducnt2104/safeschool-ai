@@ -1,26 +1,45 @@
+'use strict';
+
 require('dotenv').config();
 
 const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
 const compression = require('compression');
-const { GoogleGenAI } = require('@google/genai');
+const cookieParser = require('cookie-parser');
 const { z } = require('zod');
-const { createDatabase } = require('./database');
 
-const FAST_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
-const SECONDARY_MODEL = 'gemini-3.8-flash';
-const rawEnvModel = String(process.env.GEMINI_MODEL || '').trim();
-// Nếu chưa cấu hình hoặc cấu hình gemini-3.5-flash (đã deprecated/chậm trên API),
-// tự động định tuyến sang nhánh siêu tốc gemini-3.5-flash-lite (< 1.5s, tương thích schema gemini-3.5-flash).
-const DEFAULT_MODEL =
-  !rawEnvModel || rawEnvModel === 'gemini-3.5-flash' ? FAST_DEFAULT_MODEL : rawEnvModel;
-const GEMINI_PRIMARY_TIMEOUT_MS = 5500;
-const GEMINI_FALLBACK_TIMEOUT_MS = 14000;
-const REQUESTED_MODEL_NOTE =
-  DEFAULT_MODEL === FAST_DEFAULT_MODEL
-    ? 'Sử dụng model gemini-3.5-flash-lite (nhánh siêu tốc tối ưu độ trễ < 1.5s, tương thích cấu hình gemini-3.5-flash).'
-    : `Sử dụng model ${DEFAULT_MODEL}.`;
+const { connectMongoDatabase } = require('./database');
+const { TOKEN_ID_REGEX, ALLOWED_STATUSES, ALLOWED_RISK_LEVELS, ALLOWED_USER_ROLES } = require('./src/db/models');
+const { createApiKeyPool, parseGeminiApiKeys } = require('./src/services/apiKeyPool');
+const { createOcrService } = require('./src/services/ocr');
+const {
+  computeSha256,
+  computeImageDHash,
+  normalizeText,
+  computeContentHash,
+  tokenizeText,
+  findDuplicateImage,
+  findDuplicateContent,
+} = require('./src/services/dedup');
+const { buildFallbackAnalysis, buildInstantChatFirstAid } = require('./src/services/firstAidEngine');
+const {
+  JWT_EXPIRES_SECONDS,
+  resolveJwtSecret,
+  hashPassword,
+  verifyPassword,
+  signAuthToken,
+  setAuthCookie,
+  clearAuthCookie,
+  createLoginRateLimiter,
+  createAuthMiddleware,
+} = require('./src/services/auth');
+const {
+  ANALYSIS_RESPONSE_SCHEMA,
+  AnalysisResultSchema,
+  resolveDefaultModel,
+  createGeminiAiRunner,
+} = require('./src/services/aiAnalyzer');
 
 const SCHOOL_NAME = 'Trường THPT Tôn Đức Thắng, xã Tà Lài, Thành phố Đồng Nai';
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -28,111 +47,22 @@ const MAX_STORED_IMAGE_BYTES = 4 * 1024 * 1024;
 const ANALYSIS_CACHE_TTL_MS = 30 * 60 * 1000;
 const ANALYSIS_CACHE_MAX_ENTRIES = 200;
 
-const CATEGORIES = [
-  'Miệt thị ngoại hình (Body Shaming)',
-  'Cô lập tập thể',
-  'Vu khống / Bôi nhọ danh dự',
-  'Đe dọa bạo lực / Tống tiền',
-  'Quấy rối trực tuyến',
-  'Xâm phạm riêng tư / Rò rỉ thông tin',
-  'Nguy cơ tự hại / Khủng hoảng tâm lý',
-  'Bình thường / Không có dấu hiệu bắt nạt',
-  'Hành vi tiêu cực khác',
-];
-
-const ANALYSIS_SYSTEM_INSTRUCTION = [
-  'Bạn là Chuyên gia Tâm lý Học đường & An toàn Mạng tại Việt Nam (SafeSchool AI - Trường THPT Tôn Đức Thắng, xã Tà Lài, Thành phố Đồng Nai).',
-  'Phân tích nhanh, chuẩn xác văn bản hoặc ảnh chụp màn hình để phát hiện bắt nạt trực tuyến, tiếng lóng, teencode học đường trên Facebook, Messenger, Zalo, TikTok.',
-  'Phân biệt trêu đùa thân thiện với công kích, miệt thị, cô lập, vu khống hay đe dọa. Nếu có nguy cơ tự hại, đe dọa tính mạng hoặc bạo lực nghiêm trọng, BẮT BUỘC xếp CRITICAL.',
-  'Trả về JSON ngắn gọn, súc tích đúng Schema: trích dẫn cụm từ gây tổn thương nổi bật (evidence_excerpt), đánh giá tác động tâm lý & pháp lý theo Luật An ninh mạng 2018 (legal_psych_impact), lời trấn an ấm áp (psychological_first_aid) và 3-4 bước hành động cụ thể gồm cách giữ nguyên URL/thời gian/ID khi chụp màn hình và chặn/báo cáo.',
-].join(' ');
-
-const CHAT_SYSTEM_INSTRUCTION = [
-  'Bạn là Trợ lý Cẩm nang An toàn Mạng & Luyện Phản xạ (AI Safety Coach) của nền tảng SafeSchool AI tại Trường THPT Tôn Đức Thắng, xã Tà Lài, Thành phố Đồng Nai.',
-  'Đối tượng là học sinh THPT. Giọng văn gần gũi, tôn trọng, bảo vệ sức khỏe tinh thần và phẩm giá học sinh.',
-  'Hỗ trợ: (1) Gợi ý 2-3 câu đáp trả khéo léo, bản lĩnh khi bị trêu chọc hoặc công kích nhóm chat; (2) Lưu bằng chứng số chuẩn pháp lý (giữ URL, thời gian, ID tài khoản); (3) Chặn/báo cáo trên Facebook, Messenger, Zalo, TikTok; (4) Quyền riêng tư & Luật An ninh mạng 2018 / QĐ 874/QĐ-BTTTT.',
-  'Nếu phát hiện khủng hoảng nặng hoặc tự hại, khuyên gọi ngay Tổng đài Bảo vệ Trẻ em 111 (24/7), Đường dây nóng Ngày Mai 096 306 1414 hoặc gửi hồ sơ ẩn danh trên ứng dụng.',
-  'Trả lời súc tích theo gạch đầu dòng ngắn gọn, dễ đọc trên điện thoại.',
-].join('\n');
-
-const ANALYSIS_RESPONSE_SCHEMA = {
-  type: 'object',
-  properties: {
-    risk_level: {
-      type: 'string',
-      enum: ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'],
-      description: 'Mức độ rủi ro: LOW, MEDIUM, HIGH, hoặc CRITICAL.',
-    },
-    category: {
-      type: 'string',
-      enum: CATEGORIES,
-      description: 'Phân loại hành vi chính xác nhất bằng tiếng Việt.',
-    },
-    confidence_score: {
-      type: 'integer',
-      minimum: 0,
-      maximum: 100,
-      description: 'Độ tin cậy từ 0 đến 100 (%).',
-    },
-    evidence_excerpt: {
-      type: 'string',
-      description:
-        'Trích dẫn ngắn gọn cụm từ hoặc chi tiết hình ảnh gây tổn thương; nếu an toàn ghi "Không phát hiện chi tiết công kích."',
-    },
-    detected_signals: {
-      type: 'string',
-      description: 'Giải thích súc tích, khách quan dấu hiệu ngôn ngữ/ngữ cảnh phát hiện được.',
-    },
-    legal_psych_impact: {
-      type: 'string',
-      description:
-        'Đánh giá ngắn tác động tâm lý và quyền được bảo vệ theo Luật An ninh mạng 2018 / QĐ 874/QĐ-BTTTT.',
-    },
-    psychological_first_aid: {
-      type: 'string',
-      description: 'Lời trấn an ấm áp, đồng cảm, không phán xét dành cho học sinh ngay lúc này.',
-    },
-    actionable_steps: {
-      type: 'array',
-      minItems: 3,
-      maxItems: 4,
-      items: { type: 'string' },
-      description:
-        '3 đến 4 bước ứng phó cụ thể (lưu chứng cứ giữ URL/thời gian/ID, chặn/báo cáo trên Facebook/Zalo/TikTok).',
-    },
-  },
-  required: [
-    'risk_level',
-    'category',
-    'confidence_score',
-    'evidence_excerpt',
-    'detected_signals',
-    'legal_psych_impact',
-    'psychological_first_aid',
-    'actionable_steps',
-  ],
-  additionalProperties: false,
-};
-
-const AnalysisResultSchema = z.object({
-  risk_level: z.enum(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']),
-  category: z.string().min(2).max(140),
-  confidence_score: z.number().int().min(0).max(100),
-  evidence_excerpt: z.string().max(600).optional().default(''),
-  detected_signals: z.string().min(4).max(2000),
-  legal_psych_impact: z.string().max(1200).optional().default(''),
-  psychological_first_aid: z.string().min(4).max(2000),
-  actionable_steps: z.array(z.string().min(3).max(500)).min(1).max(6),
-});
-
 const AnalyzeRequestSchema = z.object({
   text: z.string().max(6000).optional(),
+  imageDataUrl: z.string().max(12 * 1024 * 1024).nullable().optional(),
+});
+
+const SubmitReportSchema = z.object({
+  grade_level: z.enum(['10', '11', '12', 'ANONYMOUS']).optional().default('ANONYMOUS'),
+  text: z.string().max(6000).optional().default(''),
+  student_note: z.string().max(2000).optional().default(''),
   imageDataUrl: z.string().max(12 * 1024 * 1024).nullable().optional(),
 });
 
 const CreateTicketSchema = z.object({
   grade_level: z.enum(['10', '11', '12', 'ANONYMOUS']).default('ANONYMOUS'),
   reported_text: z.string().max(6000).optional().default(''),
+  ocr_text: z.string().max(12000).optional().default(''),
   student_note: z.string().max(2000).optional().default(''),
   evidence_image: z.string().max(6 * 1024 * 1024).nullable().optional(),
   analysis: AnalysisResultSchema,
@@ -143,11 +73,12 @@ const MessageInputSchema = z.object({
     .string()
     .trim()
     .min(1, 'Vui lòng nhập nội dung tin nhắn.')
-    .max(2000, 'Tin nhắn tối đa 2.000 ký tự.'),
+    .max(4000, 'Tin nhắn tối đa 4.000 ký tự.'),
+  askAi: z.boolean().optional().default(false),
 });
 
 const StatusUpdateSchema = z.object({
-  status: z.enum(['PENDING', 'IN_PROGRESS', 'RESOLVED']),
+  status: z.enum(ALLOWED_STATUSES),
 });
 
 const ChatRequestSchema = z.object({
@@ -168,7 +99,47 @@ const ChatRequestSchema = z.object({
     .optional(),
 });
 
-const TICKET_CODE_REGEX = /^SH-[A-Z0-9]{6}$/;
+const LoginSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(3, 'Vui lòng nhập tên đăng nhập hợp lệ.')
+    .max(40),
+  password: z
+    .string()
+    .min(1, 'Vui lòng nhập mật khẩu.')
+    .max(128),
+});
+
+const CreateUserSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .min(3, 'Tên đăng nhập tối thiểu 3 ký tự.')
+    .max(40)
+    .regex(/^[a-z0-9._-]+$/, 'Tên đăng nhập chỉ gồm chữ thường, số, dấu chấm, gạch dưới hoặc gạch ngang.'),
+  password: z
+    .string()
+    .min(6, 'Mật khẩu tối thiểu 6 ký tự.')
+    .max(128),
+  fullName: z
+    .string()
+    .trim()
+    .min(2, 'Họ tên tối thiểu 2 ký tự.')
+    .max(100),
+  role: z.enum(ALLOWED_USER_ROLES).default('COUNSELOR'),
+});
+
+const UpdateUserSchema = z.object({
+  fullName: z.string().trim().min(2).max(100).optional(),
+  role: z.enum(ALLOWED_USER_ROLES).optional(),
+  isActive: z.boolean().optional(),
+});
+
+const ResetPasswordSchema = z.object({
+  password: z.string().min(6, 'Mật khẩu mới tối thiểu 6 ký tự.').max(128),
+});
 
 function parseImageDataUrl(dataUrl, maxBytes = MAX_IMAGE_BYTES) {
   if (!dataUrl) return null;
@@ -176,16 +147,14 @@ function parseImageDataUrl(dataUrl, maxBytes = MAX_IMAGE_BYTES) {
     /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=]+)$/
   );
   if (!match) {
-    const err = new Error(
-      'Định dạng ảnh không hợp lệ. Chỉ hỗ trợ ảnh PNG, JPG, WebP hoặc GIF.'
-    );
+    const err = new Error('Định dạng ảnh không hợp lệ. Chỉ hỗ trợ ảnh PNG, JPG, WebP hoặc GIF.');
     err.status = 400;
     throw err;
   }
   const mimeType = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
   const base64Data = match[2];
-  const byteSize = Math.floor((base64Data.length * 3) / 4);
-  if (byteSize > maxBytes) {
+  const buffer = Buffer.from(base64Data, 'base64');
+  if (buffer.length > maxBytes) {
     const limitMb = Math.round(maxBytes / (1024 * 1024));
     const err = new Error(`Kích thước ảnh vượt quá giới hạn ${limitMb}MB.`);
     err.status = 400;
@@ -194,75 +163,24 @@ function parseImageDataUrl(dataUrl, maxBytes = MAX_IMAGE_BYTES) {
   return {
     mimeType,
     base64Data,
+    buffer,
     normalizedDataUrl: `data:${mimeType};base64,${base64Data}`,
   };
-}
-
-function sha256Buffer(value) {
-  return crypto.createHash('sha256').update(String(value || '')).digest();
-}
-
-function constantTimeEquals(a, b) {
-  return crypto.timingSafeEqual(sha256Buffer(a), sha256Buffer(b));
-}
-
-function extractInteractionText(interaction) {
-  if (!interaction) return '';
-  if (typeof interaction.output_text === 'string' && interaction.output_text.trim()) {
-    return interaction.output_text.trim();
-  }
-  if (Array.isArray(interaction.steps)) {
-    const chunks = [];
-    for (const step of interaction.steps) {
-      if (step && step.type === 'model_output' && Array.isArray(step.content)) {
-        for (const item of step.content) {
-          if (item && item.type === 'text' && typeof item.text === 'string') {
-            chunks.push(item.text);
-          }
-        }
-      }
-    }
-    if (chunks.length > 0) return chunks.join('').trim();
-  }
-  return '';
-}
-
-function parseJsonResponse(rawText) {
-  const cleaned = String(rawText || '')
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  return JSON.parse(cleaned);
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isTransientGeminiError(error) {
-  const status = Number(error?.status || error?.statusCode || 0);
-  const msg = String(error?.message || '').toLowerCase();
-  const name = String(error?.name || '').toLowerCase();
-  return (
-    status === 429 ||
-    status === 500 ||
-    status === 502 ||
-    status === 503 ||
-    status === 504 ||
-    name === 'timeouterror' ||
-    msg.includes('timeout') ||
-    msg.includes('high demand') ||
-    msg.includes('unavailable') ||
-    msg.includes('overloaded') ||
-    msg.includes('deadline expired')
-  );
 }
 
 function classifyGeminiError(error) {
   const status = Number(error?.status || error?.statusCode || 0);
   const msg = String(error?.message || '');
   const lower = msg.toLowerCase();
+
+  if (error?.code === 'MISSING_API_KEY') {
+    return {
+      status: 503,
+      code: 'MISSING_API_KEY',
+      message:
+        'Dịch vụ AI trên máy chủ chưa được cấu hình GEMINI_API_KEYS trong tệp .env. Vui lòng liên hệ quản trị viên.',
+    };
+  }
 
   if (
     status === 401 ||
@@ -276,7 +194,7 @@ function classifyGeminiError(error) {
       status: 401,
       code: 'INVALID_API_KEY',
       message:
-        'API Key Google AI Studio trên máy chủ không hợp lệ hoặc đã hết hiệu lực. Vui lòng kiểm tra lại cấu hình GEMINI_API_KEY trong tệp .env.',
+        'API Key Google AI Studio không hợp lệ hoặc đã hết hiệu lực. Vui lòng kiểm tra GEMINI_API_KEYS.',
     };
   }
 
@@ -285,7 +203,7 @@ function classifyGeminiError(error) {
       status: 429,
       code: 'RATE_LIMITED',
       message:
-        'API Key đang tạm thời chạm giới hạn lượt gọi (Rate Limit/Quota). Vui lòng chờ vài giây rồi thử lại.',
+        'Tất cả API Key trong pool đều đang chạm giới hạn lượt gọi (Rate Limit/Quota). Vui lòng thử lại sau giây lát.',
     };
   }
 
@@ -299,541 +217,66 @@ function classifyGeminiError(error) {
     return {
       status: 503,
       code: 'AI_BUSY',
-      message:
-        'Máy chủ Google Gemini AI đang quá tải tạm thời. Vui lòng thử bấm phân tích lại sau vài giây.',
-    };
-  }
-
-  if (status === 400 && lower.includes('model')) {
-    return {
-      status: 400,
-      code: 'MODEL_ERROR',
-      message: `Không thể gọi model AI (${msg}). Vui lòng kiểm tra cấu hình GEMINI_MODEL.`,
+      message: 'Máy chủ Google Gemini AI đang quá tải tạm thời. Vui lòng thử lại sau vài giây.',
     };
   }
 
   return {
     status: status >= 400 && status < 600 ? status : 502,
     code: 'GEMINI_API_ERROR',
-    message:
-      'Không thể kết nối tới Google AI Studio lúc này. Vui lòng kiểm tra kết nối mạng hoặc thử lại sau.',
+    message: 'Không thể kết nối tới Google AI Studio lúc này. Hệ thống đã kích hoạt lớp dự phòng an toàn.',
   };
-}
-
-async function callGeminiWithRetry(fn, maxRetries = 1) {
-  let lastError;
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    try {
-      return await fn();
-    } catch (error) {
-      lastError = error;
-      if (!isTransientGeminiError(error) || attempt === maxRetries) {
-        throw error;
-      }
-      const backoffMs = 450 * 2 ** attempt + Math.floor(Math.random() * 250);
-      await sleep(backoffMs);
-    }
-  }
-  throw lastError;
-}
-
-const aiClientPool = new Map();
-const modelCooldownUntil = new Map();
-
-function getGenAIClient(apiKey) {
-  let client = aiClientPool.get(apiKey);
-  if (!client) {
-    if (aiClientPool.size >= 8) {
-      const oldestKey = aiClientPool.keys().next().value;
-      aiClientPool.delete(oldestKey);
-    }
-    client = new GoogleGenAI({ apiKey });
-    aiClientPool.set(apiKey, client);
-  }
-  return client;
-}
-
-function getThinkingLevelForModel(model) {
-  const name = String(model || '').toLowerCase();
-  if (
-    name.includes('3.8') ||
-    name.includes('4-') ||
-    name.includes('pro') ||
-    name.includes('2.5')
-  ) {
-    return 'low';
-  }
-  return 'minimal';
-}
-
-function buildAnalysisGenerationConfig(model) {
-  return {
-    thinking_level: getThinkingLevelForModel(model),
-    temperature: 0.15,
-    max_output_tokens: 1024,
-  };
-}
-
-function buildChatGenerationConfig(model) {
-  return {
-    thinking_level: getThinkingLevelForModel(model),
-    temperature: 0.25,
-    max_output_tokens: 1024,
-  };
-}
-
-/**
- * Quét JSON đang stream để trích xuất ngay các trường đã hoàn chỉnh (phục vụ SSE Progressive UI).
- */
-function extractCompletedJsonFields(raw) {
-  const src = String(raw || '').trim();
-  const objStart = src.indexOf('{');
-  if (objStart === -1) return {};
-
-  const fields = {};
-  let i = objStart + 1;
-  const n = src.length;
-
-  const skipWs = () => {
-    while (i < n && /[\s,]/.test(src[i])) i += 1;
-  };
-
-  const readJsonString = () => {
-    if (src[i] !== '"') return null;
-    const start = i;
-    i += 1;
-    while (i < n) {
-      const ch = src[i];
-      if (ch === '\\') {
-        i += 2;
-        continue;
-      }
-      if (ch === '"') {
-        const token = src.slice(start, i + 1);
-        i += 1;
-        try {
-          return JSON.parse(token);
-        } catch {
-          return null;
-        }
-      }
-      i += 1;
-    }
-    return undefined; // Chưa hoàn thành chuỗi trong stream
-  };
-
-  while (i < n) {
-    skipWs();
-    if (i >= n || src[i] === '}') break;
-    if (src[i] !== '"') {
-      i += 1;
-      continue;
-    }
-    const key = readJsonString();
-    if (key === undefined) break;
-    skipWs();
-    if (src[i] !== ':') break;
-    i += 1;
-    skipWs();
-    if (i >= n) break;
-
-    if (src[i] === '"') {
-      const val = readJsonString();
-      if (val === undefined) break;
-      if (key && val !== null) fields[key] = val;
-    } else if (src[i] === '[') {
-      i += 1;
-      const items = [];
-      let closed = false;
-      while (i < n) {
-        skipWs();
-        if (i >= n) break;
-        if (src[i] === ']') {
-          i += 1;
-          closed = true;
-          break;
-        }
-        if (src[i] === '"') {
-          const item = readJsonString();
-          if (item === undefined) break;
-          if (item !== null) items.push(item);
-        } else {
-          i += 1;
-        }
-      }
-      if (key && items.length > 0) fields[key] = items;
-      if (!closed) break;
-    } else {
-      const valStart = i;
-      while (i < n && !/[,}\s]/.test(src[i])) i += 1;
-      if (i >= n) break; // Chờ ký tự phân tách để chắc chắn số đã hoàn tất
-      const token = src.slice(valStart, i);
-      if (key && /^-?\d+(?:\.\d+)?$/.test(token)) {
-        fields[key] = Number(token);
-      }
-    }
-  }
-
-  return fields;
-}
-
-/**
- * Thử gọi model chính; bỏ qua tức thì model đang trong cooldown 429/timeout để không nghẽn luồng.
- */
-async function runWithModelFallback(primaryModel, invokeForModel) {
-  const rawCandidates = [primaryModel || DEFAULT_MODEL, FAST_DEFAULT_MODEL, SECONDARY_MODEL];
-  const uniqueCandidates = Array.from(new Set(rawCandidates.filter(Boolean)));
-  const now = Date.now();
-  const activeCandidates = uniqueCandidates.filter(
-    (m) => (modelCooldownUntil.get(m) || 0) <= now
-  );
-  const candidates = activeCandidates.length > 0 ? activeCandidates : uniqueCandidates;
-
-  let lastError;
-  for (let idx = 0; idx < candidates.length; idx += 1) {
-    const model = candidates[idx];
-    const isLastCandidate = idx === candidates.length - 1;
-    try {
-      const requestOptions = {
-        timeout_ms: isLastCandidate ? GEMINI_FALLBACK_TIMEOUT_MS : GEMINI_PRIMARY_TIMEOUT_MS,
-        retries: { strategy: 'none' },
-      };
-      const retries = isLastCandidate ? 1 : 0;
-      const result = await callGeminiWithRetry(
-        () => invokeForModel(model, requestOptions),
-        retries
-      );
-      return { result, modelUsed: model };
-    } catch (error) {
-      lastError = error;
-      const status = Number(error?.status || error?.statusCode || 0);
-      const msgLower = String(error?.message || '').toLowerCase();
-      if (status === 429 || msgLower.includes('quota') || msgLower.includes('rate limit')) {
-        modelCooldownUntil.set(model, Date.now() + 10 * 60 * 1000);
-      } else if (
-        String(error?.name || '').toLowerCase() === 'timeouterror' ||
-        msgLower.includes('timeout')
-      ) {
-        modelCooldownUntil.set(model, Date.now() + 2 * 60 * 1000);
-      }
-      if (!isTransientGeminiError(error) || isLastCandidate) {
-        throw error;
-      }
-    }
-  }
-  throw lastError;
 }
 
 function createApp(options = {}) {
-  const db = options.db || createDatabase(options.dbPath);
-  const adminPin = String(options.adminPin || process.env.ADMIN_PIN || '11092026');
-  const showDemoHintEnv = process.env.SHOW_DEMO_PIN_HINT !== 'false';
-  const isDefaultPin = adminPin === '11092026' && showDemoHintEnv;
-  const geminiModel = options.geminiModel || DEFAULT_MODEL;
-  const sessionSecret = crypto.randomBytes(32);
-
-  function resolveServerApiKey() {
-    return String(
-      options.geminiApiKey !== undefined
-        ? options.geminiApiKey
-        : process.env.GEMINI_API_KEY || ''
-    ).trim();
+  const db = options.db;
+  if (!db) {
+    throw new Error('createApp yêu cầu tham số db đã kết nối.');
   }
 
-  function signCounselorToken() {
-    const expiresAt = Date.now() + 12 * 60 * 60 * 1000;
-    const nonce = crypto.randomBytes(12).toString('hex');
-    const payload = `${expiresAt}.${nonce}`;
-    const sig = crypto
-      .createHmac('sha256', sessionSecret)
-      .update(`${payload}.${adminPin}`)
-      .digest('hex');
-    return `${payload}.${sig}`;
-  }
+  const geminiModel = resolveDefaultModel(options.geminiModel);
+  const jwtSecret = resolveJwtSecret(options.jwtSecret);
+  const explicitKeysProvided =
+    options.geminiApiKeys !== undefined || options.geminiApiKey !== undefined;
+  const rawKeys = explicitKeysProvided
+    ? options.geminiApiKeys ?? options.geminiApiKey ?? ''
+    : process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || '';
 
-  function verifyCounselorToken(token) {
-    if (!token || typeof token !== 'string') return false;
-    const parts = token.split('.');
-    if (parts.length !== 3) return false;
-    const [expiresAtStr, nonce, sig] = parts;
-    const expiresAt = Number(expiresAtStr);
-    if (!Number.isFinite(expiresAt) || expiresAt < Date.now()) return false;
-    const expectedSig = crypto
-      .createHmac('sha256', sessionSecret)
-      .update(`${expiresAtStr}.${nonce}.${adminPin}`)
-      .digest('hex');
-    if (sig.length !== expectedSig.length) return false;
-    return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig));
-  }
-
-  function requireCounselor(req, res, next) {
-    const authHeader = String(req.get('authorization') || '');
-    const match = authHeader.match(/^Bearer\s+(.+)$/i);
-    if (!match || !verifyCounselorToken(match[1].trim())) {
-      return res.status(401).json({
-        ok: false,
-        code: 'UNAUTHORIZED',
-        error: 'Phiên đăng nhập Tổ Tư vấn chưa được xác thực hoặc đã hết hạn.',
-      });
-    }
-    return next();
-  }
-
-  function buildAnalysisInputParts(text, image) {
-    const inputParts = [];
-    const userText =
-      text && text.trim()
-        ? text.trim()
-        : 'Hãy phân tích toàn bộ nội dung văn bản, bình luận và ngữ cảnh trong ảnh chụp màn hình đính kèm.';
-
-    inputParts.push({
-      type: 'text',
-      text: `Nội dung học sinh cung cấp để phân tích dấu hiệu bắt nạt trực tuyến:\n"""\n${userText}\n"""`,
+  const apiKeyPool =
+    options.apiKeyPool ||
+    createApiKeyPool(rawKeys, {
+      fallbackSingleKey: explicitKeysProvided ? '' : process.env.GEMINI_API_KEY || '',
     });
 
-    if (image) {
-      inputParts.push({
-        type: 'image',
-        data: image.base64Data,
-        mime_type: image.mimeType,
-      });
-    }
-    return inputParts;
-  }
-
-  function buildChatTranscriptFallbackPrompt(message, history) {
-    if (!Array.isArray(history) || history.length === 0) {
-      return message;
-    }
-    const recent = history.slice(-10).map((turn) => {
-      const speaker = turn.role === 'assistant' ? 'Trợ lý' : 'Học sinh';
-      return `${speaker}: ${turn.text}`;
+  const ocrService =
+    options.ocrService ||
+    createOcrService({
+      enabled: options.ocrEnabled,
     });
-    return `Ngữ cảnh hội thoại trước đó:\n${recent.join('\n')}\n\nCâu hỏi mới của học sinh: ${message}`;
-  }
 
-  function attachModelMeta(analysisObj, modelUsed) {
-    Object.defineProperty(analysisObj, '__modelUsed', {
-      value: modelUsed,
-      enumerable: false,
+  const hasCustomAiRunner = Boolean(options.aiRunner);
+  const aiRunner =
+    options.aiRunner ||
+    createGeminiAiRunner({
+      apiKeyPool,
+      model: geminiModel,
     });
-    return analysisObj;
-  }
 
-  const defaultAiRunner = {
-    async analyze({ apiKey, text, image }) {
-      const ai = getGenAIClient(apiKey);
-      const inputParts = buildAnalysisInputParts(text, image);
+  const loginLimiter = createLoginRateLimiter(options.loginRateLimit);
+  const { requireAuth, requireRole } = createAuthMiddleware(db, jwtSecret);
 
-      const { result: interaction, modelUsed } = await runWithModelFallback(
-        geminiModel,
-        (model, requestOptions) =>
-          ai.interactions.create(
-            {
-              model,
-              system_instruction: ANALYSIS_SYSTEM_INSTRUCTION,
-              // API v1 yêu cầu danh sách steps bọc nội dung đa phương thức trong bước user_input
-              input: [{ type: 'user_input', content: inputParts }],
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: ANALYSIS_RESPONSE_SCHEMA,
-              },
-              generation_config: buildAnalysisGenerationConfig(model),
-              store: false,
-            },
-            requestOptions
-          )
-      );
-
-      const rawOutput = extractInteractionText(interaction);
-      if (!rawOutput) {
-        throw new Error('Phản hồi từ AI trống.');
-      }
-      const parsed = parseJsonResponse(rawOutput);
-      const validated = AnalysisResultSchema.parse(parsed);
-      return attachModelMeta(validated, modelUsed);
-    },
-
-    async analyzeStream({ apiKey, text, image, onPartial, signal }) {
-      const ai = getGenAIClient(apiKey);
-      const inputParts = buildAnalysisInputParts(text, image);
-
-      const { result: stream, modelUsed } = await runWithModelFallback(
-        geminiModel,
-        (model, requestOptions) =>
-          ai.interactions.create(
-            {
-              model,
-              system_instruction: ANALYSIS_SYSTEM_INSTRUCTION,
-              input: [{ type: 'user_input', content: inputParts }],
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: ANALYSIS_RESPONSE_SCHEMA,
-              },
-              generation_config: buildAnalysisGenerationConfig(model),
-              stream: true,
-              store: false,
-            },
-            requestOptions
-          )
-      );
-
-      let rawOutput = '';
-      let lastFieldSignature = '';
-
-      for await (const ev of stream) {
-        if (signal?.aborted) break;
-        if (ev.event_type === 'step.delta' && ev.delta?.type === 'text' && ev.delta.text) {
-          rawOutput += ev.delta.text;
-          if (typeof onPartial === 'function') {
-            const fields = extractCompletedJsonFields(rawOutput);
-            const sig = JSON.stringify(fields);
-            if (sig !== lastFieldSignature && Object.keys(fields).length > 0) {
-              lastFieldSignature = sig;
-              onPartial(fields);
-            }
-          }
-        } else if (ev.event_type === 'error' && ev.error) {
-          const err = new Error(ev.error.message || 'Lỗi stream từ Gemini AI.');
-          err.status = ev.error.code || 502;
-          throw err;
-        }
-      }
-
-      if (!rawOutput.trim()) {
-        throw new Error('Phản hồi từ AI trống.');
-      }
-      const parsed = parseJsonResponse(rawOutput);
-      const validated = AnalysisResultSchema.parse(parsed);
-      return attachModelMeta(validated, modelUsed);
-    },
-
-    async chat({ apiKey, message, previousInteractionId, history }) {
-      const ai = getGenAIClient(apiKey);
-
-      const sendChat = (model, usePreviousId, requestOptions) => {
-        const params = {
-          model,
-          system_instruction: CHAT_SYSTEM_INSTRUCTION,
-          input: usePreviousId
-            ? message
-            : buildChatTranscriptFallbackPrompt(message, history),
-          generation_config: buildChatGenerationConfig(model),
-          store: true,
-        };
-        if (usePreviousId && previousInteractionId) {
-          params.previous_interaction_id = previousInteractionId;
-        }
-        return ai.interactions.create(params, requestOptions);
-      };
-
-      const { result: interaction, modelUsed } = await runWithModelFallback(
-        geminiModel,
-        async (model, requestOptions) => {
-          const canContinue = Boolean(previousInteractionId) && model === geminiModel;
-          if (!canContinue) {
-            return sendChat(model, false, requestOptions);
-          }
-          try {
-            return await sendChat(model, true, requestOptions);
-          } catch (err) {
-            const status = Number(err?.status || err?.statusCode || 0);
-            if (status === 400 || status === 404) {
-              return sendChat(model, false, requestOptions);
-            }
-            throw err;
-          }
-        }
-      );
-
-      const reply = extractInteractionText(interaction);
-      if (!reply) {
-        throw new Error('Trợ lý AI không trả về nội dung.');
-      }
-      return {
-        reply,
-        interactionId: interaction.id || null,
-        modelUsed,
-      };
-    },
-
-    async chatStream({ apiKey, message, previousInteractionId, history, onDelta, signal }) {
-      const ai = getGenAIClient(apiKey);
-
-      const openChatStream = (model, usePreviousId, requestOptions) => {
-        const params = {
-          model,
-          system_instruction: CHAT_SYSTEM_INSTRUCTION,
-          input: usePreviousId
-            ? message
-            : buildChatTranscriptFallbackPrompt(message, history),
-          generation_config: buildChatGenerationConfig(model),
-          stream: true,
-          store: true,
-        };
-        if (usePreviousId && previousInteractionId) {
-          params.previous_interaction_id = previousInteractionId;
-        }
-        return ai.interactions.create(params, requestOptions);
-      };
-
-      const { result: stream, modelUsed } = await runWithModelFallback(
-        geminiModel,
-        async (model, requestOptions) => {
-          const canContinue = Boolean(previousInteractionId) && model === geminiModel;
-          if (!canContinue) {
-            return openChatStream(model, false, requestOptions);
-          }
-          try {
-            return await openChatStream(model, true, requestOptions);
-          } catch (err) {
-            const status = Number(err?.status || err?.statusCode || 0);
-            if (status === 400 || status === 404) {
-              return openChatStream(model, false, requestOptions);
-            }
-            throw err;
-          }
-        }
-      );
-
-      let reply = '';
-      let interactionId = null;
-
-      for await (const ev of stream) {
-        if (signal?.aborted) break;
-        if (ev.event_type === 'step.delta' && ev.delta?.type === 'text' && ev.delta.text) {
-          reply += ev.delta.text;
-          if (typeof onDelta === 'function') {
-            onDelta(ev.delta.text);
-          }
-        } else if (ev.event_type === 'interaction.completed' && ev.interaction?.id) {
-          interactionId = ev.interaction.id;
-        } else if (ev.event_type === 'interaction.created' && ev.interaction?.id) {
-          interactionId = interactionId || ev.interaction.id;
-        }
-      }
-
-      if (!reply.trim()) {
-        throw new Error('Trợ lý AI không trả về nội dung.');
-      }
-      return { reply, interactionId, modelUsed };
-    },
-  };
-
-  const aiRunner = options.aiRunner || defaultAiRunner;
-
-  // Bộ nhớ đệm SHA-256 cho nội dung phân tích trùng lặp (< 10ms)
+  // Bộ nhớ đệm LRU ngắn hạn cho kết quả AI text-only
   const analyzeCache = new Map();
 
-  function computeAnalyzeCacheKey(text, image) {
+  function computeAnalyzeCacheKey(text, ocrText, imageHash) {
     const hash = crypto.createHash('sha256');
     hash.update(String(geminiModel || ''));
     hash.update('\0');
-    hash.update(String(text || '').trim());
+    hash.update(normalizeText(text));
     hash.update('\0');
-    hash.update(image ? `${image.mimeType}:${image.base64Data}` : '');
+    hash.update(normalizeText(ocrText));
+    hash.update('\0');
+    hash.update(String(imageHash || ''));
     return hash.digest('hex');
   }
 
@@ -844,7 +287,6 @@ function createApp(options = {}) {
       analyzeCache.delete(cacheKey);
       return null;
     }
-    // LRU touch
     analyzeCache.delete(cacheKey);
     analyzeCache.set(cacheKey, entry);
     return entry;
@@ -862,113 +304,22 @@ function createApp(options = {}) {
     });
   }
 
-  const app = express();
-  app.disable('x-powered-by');
-  app.use(
-    compression({
-      threshold: 512,
-      filter: (req, res) => {
-        if (req.path.endsWith('/stream') || req.headers.accept === 'text/event-stream') {
-          return false;
-        }
-        return compression.filter(req, res);
-      },
-    })
-  );
-  app.use(express.json({ limit: '12mb' }));
+  // Real-time Alert SSE Hub cho Admin / Counselor Dashboard (Báo động đỏ Mức 3)
+  const alertSubscribers = new Set();
 
-  // Header bảo mật cơ bản và tôn trọng chính sách Zero-Identity
-  app.use((_req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    next();
-  });
-
-  // Phục vụ trực tiếp các thư viện UI từ node_modules để tránh phụ thuộc mạng CDN
-  app.get('/vendor/chart.umd.min.js', (_req, res) => {
-    res.sendFile(
-      path.join(__dirname, 'node_modules', 'chart.js', 'dist', 'chart.umd.min.js')
-    );
-  });
-  app.get('/vendor/lucide.min.js', (_req, res) => {
-    res.sendFile(
-      path.join(__dirname, 'node_modules', 'lucide', 'dist', 'umd', 'lucide.min.js')
-    );
-  });
-
-  app.use(
-    express.static(path.join(__dirname, 'public'), {
-      setHeaders: (res) => {
-        res.setHeader('Cache-Control', 'no-cache');
-      },
-    })
-  );
-
-  app.get('/api/health', (_req, res) => {
-    const dbOk = db.ping();
-    res.json({
-      ok: dbOk,
-      db: dbOk ? 'connected' : 'error',
-      model: geminiModel,
-      timestamp: new Date().toISOString(),
-    });
-  });
-
-  app.get('/api/config/status', (_req, res) => {
-    const hasServerKey = Boolean(
-      options.geminiApiKey !== undefined
-        ? String(options.geminiApiKey).trim()
-        : String(process.env.GEMINI_API_KEY || '').trim()
-    );
-    res.json({
-      ok: true,
-      serverKeyConfigured: hasServerKey,
-      model: geminiModel,
-      requestedModelNote: REQUESTED_MODEL_NOTE,
-      isDefaultPin,
-      demoPinHint: isDefaultPin ? '11092026' : null,
-      schoolName: SCHOOL_NAME,
-    });
-  });
-
-  function validateAnalyzeInput(body) {
-    const parsedBody = AnalyzeRequestSchema.safeParse(body);
-    if (!parsedBody.success) {
-      return { status: 400, code: 'VALIDATION_ERROR', error: 'Dữ liệu gửi lên không hợp lệ.' };
-    }
-    const text = (parsedBody.data.text || '').trim();
-    const rawImage = parsedBody.data.imageDataUrl || null;
-    if (!text && !rawImage) {
-      return {
-        status: 400,
-        code: 'EMPTY_INPUT',
-        error:
-          'Vui lòng nhập nội dung tin nhắn/bình luận hoặc đính kèm ảnh chụp màn hình để AI phân tích.',
-      };
-    }
-    let parsedImage = null;
-    if (rawImage) {
-      try {
-        parsedImage = parseImageDataUrl(rawImage, MAX_IMAGE_BYTES);
-      } catch (err) {
-        return {
-          status: err.status || 400,
-          code: 'INVALID_IMAGE',
-          error: err.message,
-        };
+  function broadcastCounselorEvent(eventName, payload) {
+    if (alertSubscribers.size === 0) return;
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const sub of alertSubscribers) {
+      if (sub.res.writableEnded || sub.res.destroyed) {
+        alertSubscribers.delete(sub);
+        continue;
+      }
+      sub.res.write(frame);
+      if (typeof sub.res.flush === 'function') {
+        sub.res.flush();
       }
     }
-    const apiKey = resolveServerApiKey();
-    if (!apiKey) {
-      return {
-        status: 503,
-        code: 'MISSING_API_KEY',
-        error:
-          'Dịch vụ phân tích AI trên máy chủ chưa được cấu hình GEMINI_API_KEY trong tệp .env. Vui lòng liên hệ quản trị viên hệ thống.',
-      };
-    }
-    return { ok: true, text, parsedImage, apiKey };
   }
 
   function initSseResponse(res) {
@@ -1000,152 +351,483 @@ function createApp(options = {}) {
     }
   }
 
-  app.post('/api/analyze', async (req, res) => {
-    const startedAt = Date.now();
-    const checked = validateAnalyzeInput(req.body);
-    if (!checked.ok) {
-      return res.status(checked.status).json({
-        ok: false,
-        code: checked.code,
-        error: checked.error,
+  function buildAnalysisFromReport(matchedReport) {
+    return {
+      risk_level: Number(matchedReport.riskLevel),
+      category: matchedReport.category,
+      confidence_score: Number(matchedReport.confidenceScore || 85),
+      evidence_excerpt: matchedReport.evidenceExcerpt || '',
+      detected_signals: matchedReport.detectedSignals || '',
+      legal_psych_impact: matchedReport.legalPsychImpact || '',
+      psychological_first_aid: matchedReport.psychologicalFirstAid || '',
+      actionable_steps: Array.isArray(matchedReport.actionableSteps)
+        ? matchedReport.actionableSteps
+        : [],
+    };
+  }
+
+  /**
+   * Pipeline xử lý chuẩn:
+   * 1) Hash ảnh (SHA-256 + dHash) -> Kiểm tra trùng lặp ảnh
+   * 2) Local OCR (Tesseract vie+eng + Sharp) nếu chưa có OCR trùng lặp
+   * 3) Chuẩn hóa văn bản -> Kiểm tra trùng lặp nội dung (SHA-256 + Jaccard/Cosine)
+   * 4) Chỉ gửi TEXT (mô tả + ocrText) lên Cloud AI (xoay vòng API key) -> 3 mức rủi ro (1, 2, 3)
+   */
+  async function runAnalysisPipeline({
+    text = '',
+    studentNote = '',
+    parsedImage = null,
+    allowFallback = true,
+    onStage = null,
+    onPartial = null,
+    signal = null,
+  }) {
+    const cleanText = String(text || '').trim();
+    const cleanNote = String(studentNote || '').trim();
+    const aiInputText = [cleanText, cleanNote].filter(Boolean).join('\n').trim();
+    let imageHash = null;
+    let imagePerceptualHash = null;
+    let ocrText = '';
+    let ocrMeta = { confidence: 0, durationMs: 0, darkModeInverted: false, fromCache: false };
+    let isDuplicate = false;
+    let duplicateOfTokenId = null;
+    let duplicateReason = null;
+    let similarityScore = 0;
+
+    const recentReports = await db.findRecentForDeduplication(200);
+
+    if (parsedImage) {
+      imageHash = computeSha256(parsedImage.buffer);
+      try {
+        imagePerceptualHash = await computeImageDHash(parsedImage.buffer);
+      } catch {
+        imagePerceptualHash = null;
+      }
+
+      const dupImg = findDuplicateImage({
+        imageHash,
+        imagePerceptualHash,
+        recentReports,
       });
+
+      if (dupImg) {
+        ocrText = dupImg.matchedReport.ocrText || '';
+        ocrMeta.fromCache = true;
+        const matchedTextNorm = normalizeText(dupImg.matchedReport.textContent || '');
+        const incomingTextNorm = normalizeText(cleanText);
+
+        // Nếu chỉ gửi ảnh trùng hoặc văn bản kèm theo cũng giống -> tái sử dụng trọn vẹn kết quả AI
+        if (!incomingTextNorm || incomingTextNorm === matchedTextNorm) {
+          isDuplicate = true;
+          duplicateOfTokenId = dupImg.matchedReport.tokenId;
+          duplicateReason = dupImg.reason;
+          similarityScore = dupImg.similarity;
+
+          if (typeof onStage === 'function') {
+            onStage('dedup_hit', 'Phát hiện ảnh trùng lặp — tái sử dụng kết quả phân tích tiết kiệm Token AI...', 95);
+          }
+
+          const coreText = [cleanText || cleanNote, ocrText].filter(Boolean).join('\n').trim();
+          return {
+            analysis: buildAnalysisFromReport(dupImg.matchedReport),
+            ocrText,
+            ocrMeta,
+            imageHash,
+            imagePerceptualHash,
+            contentHash: computeContentHash(coreText),
+            contentTokens: tokenizeText(coreText),
+            isDuplicate,
+            duplicateOfTokenId,
+            duplicateReason,
+            similarityScore,
+            cached: true,
+            usedFallback: false,
+            modelUsed: 'dedup-cache',
+          };
+        }
+      }
+
+      if (!dupImg && ocrService) {
+        if (typeof onStage === 'function') {
+          onStage('ocr', 'Local OCR đang trích xuất văn bản tiếng Việt & Anh từ ảnh...', 38);
+        }
+        try {
+          const ocrRes = await ocrService.extractText(parsedImage.buffer);
+          ocrText = ocrRes.text || '';
+          ocrMeta = {
+            confidence: ocrRes.confidence || 0,
+            durationMs: ocrRes.durationMs || 0,
+            darkModeInverted: Boolean(ocrRes.darkModeInverted),
+            fromCache: false,
+          };
+        } catch {
+          ocrText = '';
+        }
+      }
     }
 
-    const { text, parsedImage, apiKey } = checked;
-    const cacheKey = computeAnalyzeCacheKey(text, parsedImage);
-    const cachedHit = getCachedAnalysis(cacheKey);
-    if (cachedHit) {
-      return res.json({
-        ok: true,
+    const combinedText = [cleanText || cleanNote, ocrText].filter(Boolean).join('\n').trim();
+    const contentHash = computeContentHash(combinedText);
+    const contentTokens = tokenizeText(combinedText);
+
+    const dupText = findDuplicateContent({
+      combinedText,
+      contentHash,
+      contentTokens,
+      recentReports,
+    });
+
+    if (dupText) {
+      isDuplicate = true;
+      duplicateOfTokenId = dupText.matchedReport.tokenId;
+      duplicateReason = dupText.reason;
+      similarityScore = dupText.similarity;
+
+      if (typeof onStage === 'function') {
+        onStage('dedup_hit', 'Phát hiện nội dung trùng lặp — tái sử dụng kết quả phân tích cũ...', 95);
+      }
+
+      return {
+        analysis: buildAnalysisFromReport(dupText.matchedReport),
+        ocrText,
+        ocrMeta,
+        imageHash,
+        imagePerceptualHash,
+        contentHash,
+        contentTokens,
+        isDuplicate,
+        duplicateOfTokenId,
+        duplicateReason,
+        similarityScore,
         cached: true,
-        latencyMs: Date.now() - startedAt,
-        modelUsed: cachedHit.modelUsed,
-        analysis: cachedHit.analysis,
-      });
+        usedFallback: false,
+        modelUsed: 'dedup-cache',
+      };
+    }
+
+    const cacheKey = computeAnalyzeCacheKey(aiInputText, ocrText, imageHash);
+    const lruHit = getCachedAnalysis(cacheKey);
+    if (lruHit) {
+      if (typeof onStage === 'function') {
+        onStage('cache_hit', 'Tìm thấy kết quả tức thì từ bộ nhớ đệm SHA-256...', 96);
+      }
+      return {
+        analysis: lruHit.analysis,
+        ocrText,
+        ocrMeta,
+        imageHash,
+        imagePerceptualHash,
+        contentHash,
+        contentTokens,
+        isDuplicate: false,
+        duplicateOfTokenId: null,
+        duplicateReason: null,
+        similarityScore: 0,
+        cached: true,
+        usedFallback: false,
+        modelUsed: lruHit.modelUsed,
+      };
+    }
+
+    // Kiểm tra xem có API key hay runner test không
+    if (!apiKeyPool.hasKeys() && !hasCustomAiRunner) {
+      if (!allowFallback) {
+        const err = new Error('Chưa cấu hình GEMINI_API_KEYS trên máy chủ.');
+        err.code = 'MISSING_API_KEY';
+        err.status = 503;
+        throw err;
+      }
+      const fallbackAnalysis = buildFallbackAnalysis({ text: aiInputText, ocrText });
+      return {
+        analysis: fallbackAnalysis,
+        ocrText,
+        ocrMeta,
+        imageHash,
+        imagePerceptualHash,
+        contentHash,
+        contentTokens,
+        isDuplicate: false,
+        duplicateOfTokenId: null,
+        duplicateReason: null,
+        similarityScore: 0,
+        cached: false,
+        usedFallback: true,
+        modelUsed: 'local-firstaid-fallback',
+      };
+    }
+
+    if (typeof onStage === 'function') {
+      onStage(
+        'scanning',
+        ocrText
+          ? 'Cloud AI đang phân tích văn bản & nội dung OCR (tiết kiệm 100% Token Vision)...'
+          : 'Cloud AI đang phân tích ngữ cảnh, tiếng lóng & 3 mức độ rủi ro...',
+        62
+      );
     }
 
     try {
-      const analysis = await aiRunner.analyze({
-        apiKey,
-        text,
-        image: parsedImage,
-      });
+      let analysis;
+      if (typeof aiRunner.analyzeStream === 'function' && typeof onPartial === 'function') {
+        analysis = await aiRunner.analyzeStream({
+          text: aiInputText,
+          ocrText,
+          signal,
+          onPartial,
+        });
+      } else {
+        analysis = await aiRunner.analyze({
+          text: aiInputText,
+          ocrText,
+        });
+      }
+
       const modelUsed = analysis?.__modelUsed || geminiModel;
       setCachedAnalysis(cacheKey, analysis, modelUsed);
+
+      return {
+        analysis,
+        ocrText,
+        ocrMeta,
+        imageHash,
+        imagePerceptualHash,
+        contentHash,
+        contentTokens,
+        isDuplicate: false,
+        duplicateOfTokenId: null,
+        duplicateReason: null,
+        similarityScore: 0,
+        cached: false,
+        usedFallback: false,
+        modelUsed,
+      };
+    } catch (error) {
+      if (!allowFallback) {
+        throw error;
+      }
+      const fallbackAnalysis = buildFallbackAnalysis({ text: aiInputText, ocrText });
+      return {
+        analysis: fallbackAnalysis,
+        ocrText,
+        ocrMeta,
+        imageHash,
+        imagePerceptualHash,
+        contentHash,
+        contentTokens,
+        isDuplicate: false,
+        duplicateOfTokenId: null,
+        duplicateReason: null,
+        similarityScore: 0,
+        cached: false,
+        usedFallback: true,
+        modelUsed: 'local-firstaid-fallback',
+      };
+    }
+  }
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  app.use(
+    compression({
+      threshold: 512,
+      filter: (req, res) => {
+        if (req.path.endsWith('/stream') || req.headers.accept === 'text/event-stream') {
+          return false;
+        }
+        return compression.filter(req, res);
+      },
+    })
+  );
+  app.use(cookieParser());
+  app.use(express.json({ limit: '12mb' }));
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
+  app.get('/vendor/chart.umd.min.js', (_req, res) => {
+    res.sendFile(path.join(__dirname, 'node_modules', 'chart.js', 'dist', 'chart.umd.min.js'));
+  });
+  app.get('/vendor/lucide.min.js', (_req, res) => {
+    res.sendFile(path.join(__dirname, 'node_modules', 'lucide', 'dist', 'umd', 'lucide.min.js'));
+  });
+
+  app.use(
+    express.static(path.join(__dirname, 'public'), {
+      setHeaders: (res) => {
+        res.setHeader('Cache-Control', 'no-cache');
+      },
+    })
+  );
+
+  // ==================== HEALTH & CONFIG ====================
+  app.get('/api/health', async (_req, res) => {
+    const dbOk = await db.ping();
+    res.json({
+      ok: dbOk,
+      db: dbOk ? 'connected' : 'error',
+      dbMode: db.mode || 'mongodb',
+      model: geminiModel,
+      ocrEnabled: Boolean(ocrService?.enabled),
+      apiKeyPool: apiKeyPool.getPoolStatus(),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/config/status', (_req, res) => {
+    const poolStatus = apiKeyPool.getPoolStatus();
+    res.json({
+      ok: true,
+      serverKeyConfigured: poolStatus.totalKeys > 0,
+      apiKeyPool: poolStatus,
+      model: geminiModel,
+      schoolName: SCHOOL_NAME,
+      riskLevels: ALLOWED_RISK_LEVELS,
+      ocrEnabled: Boolean(ocrService?.enabled),
+    });
+  });
+
+  // ==================== PHÂN HỆ A: STUDENT PORTAL (100% ẨN DANH) ====================
+  function validateAnalyzeBody(body) {
+    const parsed = AnalyzeRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return { status: 400, code: 'VALIDATION_ERROR', error: 'Dữ liệu gửi lên không hợp lệ.' };
+    }
+    const text = (parsed.data.text || '').trim();
+    const rawImage = parsed.data.imageDataUrl || null;
+    if (!text && !rawImage) {
+      return {
+        status: 400,
+        code: 'EMPTY_INPUT',
+        error: 'Vui lòng nhập nội dung sự việc hoặc tải ảnh chụp màn hình bằng chứng.',
+      };
+    }
+    let parsedImage = null;
+    if (rawImage) {
+      try {
+        parsedImage = parseImageDataUrl(rawImage, MAX_IMAGE_BYTES);
+      } catch (err) {
+        return {
+          status: err.status || 400,
+          code: 'INVALID_IMAGE',
+          error: err.message,
+        };
+      }
+    }
+    return { ok: true, text, parsedImage };
+  }
+
+  app.post('/api/analyze', async (req, res) => {
+    const startedAt = Date.now();
+    const checked = validateAnalyzeBody(req.body);
+    if (!checked.ok) {
+      return res.status(checked.status).json({ ok: false, code: checked.code, error: checked.error });
+    }
+
+    try {
+      const result = await runAnalysisPipeline({
+        text: checked.text,
+        parsedImage: checked.parsedImage,
+        allowFallback: false,
+      });
+
       return res.json({
         ok: true,
-        cached: false,
+        cached: result.cached,
+        usedFallback: result.usedFallback,
         latencyMs: Date.now() - startedAt,
-        modelUsed,
-        analysis,
+        modelUsed: result.modelUsed,
+        ocrText: result.ocrText,
+        ocrMeta: result.ocrMeta,
+        deduplication: {
+          isDuplicate: result.isDuplicate,
+          duplicateOfTokenId: result.duplicateOfTokenId,
+          reason: result.duplicateReason,
+          similarity: result.similarityScore,
+        },
+        analysis: result.analysis,
       });
     } catch (error) {
       const mapped = classifyGeminiError(error);
-      return res.status(mapped.status).json({
-        ok: false,
-        code: mapped.code,
-        error: mapped.message,
-      });
+      return res.status(mapped.status).json({ ok: false, code: mapped.code, error: mapped.message });
     }
   });
 
   app.post('/api/analyze/stream', async (req, res) => {
     const startedAt = Date.now();
-    const checked = validateAnalyzeInput(req.body);
+    const checked = validateAnalyzeBody(req.body);
     if (!checked.ok) {
-      return res.status(checked.status).json({
-        ok: false,
-        code: checked.code,
-        error: checked.error,
-      });
+      return res.status(checked.status).json({ ok: false, code: checked.code, error: checked.error });
     }
 
-    const { text, parsedImage, apiKey } = checked;
+    if (!apiKeyPool.hasKeys() && !hasCustomAiRunner) {
+      const mapped = classifyGeminiError({ code: 'MISSING_API_KEY' });
+      return res.status(mapped.status).json({ ok: false, code: mapped.code, error: mapped.message });
+    }
+
     initSseResponse(res);
-
     const abortController = attachSseAbort(res);
-
     const elapsed = () => Date.now() - startedAt;
 
-    const cacheKey = computeAnalyzeCacheKey(text, parsedImage);
-    const cachedHit = getCachedAnalysis(cacheKey);
-    if (cachedHit) {
-      sendSseEvent(res, 'stage', {
-        step: 'cache_hit',
-        label: 'Tìm thấy kết quả tức thì từ bộ nhớ đệm SHA-256...',
-        percent: 96,
-        elapsedMs: elapsed(),
-      });
-      sendSseEvent(res, 'done', {
-        ok: true,
-        cached: true,
-        latencyMs: elapsed(),
-        modelUsed: cachedHit.modelUsed,
-        analysis: cachedHit.analysis,
-      });
-      return res.end();
-    }
-
     sendSseEvent(res, 'stage', {
-      step: 'scanning',
-      label: parsedImage
-        ? 'AI đang quét hình ảnh & đọc ngữ cảnh tin nhắn...'
-        : 'AI đang quét ngữ cảnh & tín hiệu tâm lý...',
-      percent: 45,
+      step: 'optimize',
+      label: 'Đang kiểm tra mã băm chống trùng lặp & chuẩn bị phân tích...',
+      percent: 18,
       elapsedMs: elapsed(),
     });
 
     try {
       let sentFirstAidStage = false;
-      let analysis;
-
-      if (typeof aiRunner.analyzeStream === 'function') {
-        analysis = await aiRunner.analyzeStream({
-          apiKey,
-          text,
-          image: parsedImage,
-          signal: abortController.signal,
-          onPartial: (fields) => {
-            if (!sentFirstAidStage && fields.psychological_first_aid) {
-              sentFirstAidStage = true;
-              sendSseEvent(res, 'stage', {
-                step: 'first_aid',
-                label: 'Đang hoàn tất sơ cứu tâm lý & kịch bản ứng phó...',
-                percent: 86,
-                elapsedMs: elapsed(),
-              });
-            }
-            sendSseEvent(res, 'partial', {
-              fields,
+      const result = await runAnalysisPipeline({
+        text: checked.text,
+        parsedImage: checked.parsedImage,
+        allowFallback: false,
+        signal: abortController.signal,
+        onStage: (step, label, percent) => {
+          sendSseEvent(res, 'stage', { step, label, percent, elapsedMs: elapsed() });
+        },
+        onPartial: (fields) => {
+          if (!sentFirstAidStage && fields.psychological_first_aid) {
+            sentFirstAidStage = true;
+            sendSseEvent(res, 'stage', {
+              step: 'first_aid',
+              label: 'Đang hoàn tất sơ cứu tâm lý & hướng dẫn bảo vệ...',
+              percent: 88,
               elapsedMs: elapsed(),
             });
-          },
-        });
-      } else {
-        analysis = await aiRunner.analyze({
-          apiKey,
-          text,
-          image: parsedImage,
-        });
-      }
+          }
+          sendSseEvent(res, 'partial', { fields, elapsedMs: elapsed() });
+        },
+      });
 
       if (abortController.signal.aborted) return res.end();
 
-      const modelUsed = analysis?.__modelUsed || geminiModel;
-      setCachedAnalysis(cacheKey, analysis, modelUsed);
-
       sendSseEvent(res, 'stage', {
         step: 'done',
-        label: 'Hoàn tất phân tích & sơ cứu tâm lý',
+        label: 'Hoàn tất phân tích 3 mức rủi ro & sơ cứu tâm lý',
         percent: 100,
         elapsedMs: elapsed(),
       });
       sendSseEvent(res, 'done', {
         ok: true,
-        cached: false,
+        cached: result.cached,
+        usedFallback: result.usedFallback,
         latencyMs: elapsed(),
-        modelUsed,
-        analysis,
+        modelUsed: result.modelUsed,
+        ocrText: result.ocrText,
+        ocrMeta: result.ocrMeta,
+        deduplication: {
+          isDuplicate: result.isDuplicate,
+          duplicateOfTokenId: result.duplicateOfTokenId,
+          reason: result.duplicateReason,
+          similarity: result.similarityScore,
+        },
+        analysis: result.analysis,
       });
       return res.end();
     } catch (error) {
@@ -1161,26 +843,79 @@ function createApp(options = {}) {
     }
   });
 
-  app.post('/api/tickets', (req, res) => {
-    const parsedBody = CreateTicketSchema.safeParse(req.body);
-    if (!parsedBody.success) {
-      return res.status(400).json({
-        ok: false,
-        code: 'VALIDATION_ERROR',
-        error: 'Thông tin hồ sơ không đầy đủ hoặc không hợp lệ.',
+  /**
+   * Luồng 1 bước trọn vẹn cho Học sinh:
+   * Nhập nội dung / ảnh -> OCR + Lọc trùng + Cloud AI (có fallback 24/7) -> Lưu MongoDB + Cấp Token ID + Real-time Alert nếu Mức 3.
+   */
+  async function persistReportAndBroadcast({
+    gradeLevel,
+    textContent,
+    studentNote,
+    evidenceImage,
+    pipelineResult,
+  }) {
+    const report = await db.createReport({
+      gradeLevel,
+      textContent,
+      ocrText: pipelineResult.ocrText || '',
+      studentNote,
+      evidenceImage,
+      imageHash: pipelineResult.imageHash,
+      imagePerceptualHash: pipelineResult.imagePerceptualHash,
+      contentHash: pipelineResult.contentHash,
+      contentTokens: pipelineResult.contentTokens,
+      isDuplicate: pipelineResult.isDuplicate,
+      duplicateOfTokenId: pipelineResult.duplicateOfTokenId,
+      duplicateReason: pipelineResult.duplicateReason,
+      riskLevel: pipelineResult.analysis.risk_level,
+      category: pipelineResult.analysis.category,
+      confidenceScore: pipelineResult.analysis.confidence_score,
+      evidenceExcerpt: pipelineResult.analysis.evidence_excerpt,
+      detectedSignals: pipelineResult.analysis.detected_signals,
+      legalPsychImpact: pipelineResult.analysis.legal_psych_impact,
+      psychologicalFirstAid: pipelineResult.analysis.psychological_first_aid,
+      actionableSteps: pipelineResult.analysis.actionable_steps,
+    });
+
+    if (report.riskLevel === 3) {
+      broadcastCounselorEvent('urgent_report', {
+        tokenId: report.tokenId,
+        riskLevel: report.riskLevel,
+        category: report.category,
+        excerpt: report.evidenceExcerpt,
+        createdAt: report.createdAt,
+      });
+    } else {
+      broadcastCounselorEvent('new_report', {
+        tokenId: report.tokenId,
+        riskLevel: report.riskLevel,
+        category: report.category,
+        createdAt: report.createdAt,
       });
     }
 
-    const { grade_level, reported_text, student_note, evidence_image, analysis } =
-      parsedBody.data;
+    return report;
+  }
 
-    let normalizedImage = null;
-    if (evidence_image) {
+  app.post('/api/reports', async (req, res, next) => {
+    const startedAt = Date.now();
+    const parsed = SubmitReportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: 'Thông tin báo cáo không hợp lệ.',
+      });
+    }
+
+    const { grade_level, text, student_note, imageDataUrl } = parsed.data;
+    const cleanText = text.trim();
+    const cleanNote = student_note.trim();
+
+    let parsedImage = null;
+    if (imageDataUrl) {
       try {
-        normalizedImage = parseImageDataUrl(
-          evidence_image,
-          MAX_STORED_IMAGE_BYTES
-        ).normalizedDataUrl;
+        parsedImage = parseImageDataUrl(imageDataUrl, MAX_STORED_IMAGE_BYTES);
       } catch (err) {
         return res.status(err.status || 400).json({
           ok: false,
@@ -1190,7 +925,220 @@ function createApp(options = {}) {
       }
     }
 
-    if (!reported_text.trim() && !normalizedImage && !student_note.trim()) {
+    if (!cleanText && !cleanNote && !parsedImage) {
+      return res.status(400).json({
+        ok: false,
+        code: 'EMPTY_REPORT',
+        error: 'Vui lòng nhập mô tả sự việc hoặc đính kèm ảnh chụp màn hình.',
+      });
+    }
+
+    try {
+      const pipelineResult = await runAnalysisPipeline({
+        text: cleanText,
+        studentNote: cleanNote,
+        parsedImage,
+        allowFallback: true,
+      });
+
+      const report = await persistReportAndBroadcast({
+        gradeLevel: grade_level,
+        textContent: cleanText,
+        studentNote: cleanNote,
+        evidenceImage: parsedImage ? parsedImage.normalizedDataUrl : null,
+        pipelineResult,
+      });
+
+      return res.status(201).json({
+        ok: true,
+        latencyMs: Date.now() - startedAt,
+        cached: pipelineResult.cached,
+        usedFallback: pipelineResult.usedFallback,
+        modelUsed: pipelineResult.modelUsed,
+        ocrText: pipelineResult.ocrText,
+        ocrMeta: pipelineResult.ocrMeta,
+        deduplication: {
+          isDuplicate: pipelineResult.isDuplicate,
+          duplicateOfTokenId: pipelineResult.duplicateOfTokenId,
+          reason: pipelineResult.duplicateReason,
+          similarity: pipelineResult.similarityScore,
+        },
+        analysis: pipelineResult.analysis,
+        report: {
+          tokenId: report.tokenId,
+          gradeLevel: report.gradeLevel,
+          riskLevel: report.riskLevel,
+          urgentAlert: report.urgentAlert,
+          category: report.category,
+          status: report.status,
+          isDuplicate: report.isDuplicate,
+          duplicateOfTokenId: report.duplicateOfTokenId,
+          ocrText: report.ocrText,
+          createdAt: report.createdAt,
+        },
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  app.post('/api/reports/stream', async (req, res) => {
+    const startedAt = Date.now();
+    const parsed = SubmitReportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: 'Thông tin báo cáo không hợp lệ.',
+      });
+    }
+
+    const { grade_level, text, student_note, imageDataUrl } = parsed.data;
+    const cleanText = text.trim();
+    const cleanNote = student_note.trim();
+
+    let parsedImage = null;
+    if (imageDataUrl) {
+      try {
+        parsedImage = parseImageDataUrl(imageDataUrl, MAX_STORED_IMAGE_BYTES);
+      } catch (err) {
+        return res.status(err.status || 400).json({
+          ok: false,
+          code: 'INVALID_IMAGE',
+          error: err.message,
+        });
+      }
+    }
+
+    if (!cleanText && !cleanNote && !parsedImage) {
+      return res.status(400).json({
+        ok: false,
+        code: 'EMPTY_REPORT',
+        error: 'Vui lòng nhập mô tả sự việc hoặc đính kèm ảnh chụp màn hình.',
+      });
+    }
+
+    initSseResponse(res);
+    const abortController = attachSseAbort(res);
+    const elapsed = () => Date.now() - startedAt;
+
+    sendSseEvent(res, 'stage', {
+      step: 'optimize',
+      label: 'Đang băm ảnh SHA-256 / dHash & kiểm tra chống trùng lặp...',
+      percent: 18,
+      elapsedMs: elapsed(),
+    });
+
+    try {
+      let sentFirstAidStage = false;
+      const pipelineResult = await runAnalysisPipeline({
+        text: cleanText,
+        studentNote: cleanNote,
+        parsedImage,
+        allowFallback: true,
+        signal: abortController.signal,
+        onStage: (step, label, percent) => {
+          sendSseEvent(res, 'stage', { step, label, percent, elapsedMs: elapsed() });
+        },
+        onPartial: (fields) => {
+          if (!sentFirstAidStage && fields.psychological_first_aid) {
+            sentFirstAidStage = true;
+            sendSseEvent(res, 'stage', {
+              step: 'first_aid',
+              label: 'Đang hoàn tất sơ cứu tâm lý & cấp mã Token ID bảo mật...',
+              percent: 86,
+              elapsedMs: elapsed(),
+            });
+          }
+          sendSseEvent(res, 'partial', { fields, elapsedMs: elapsed() });
+        },
+      });
+
+      if (abortController.signal.aborted) return res.end();
+
+      const report = await persistReportAndBroadcast({
+        gradeLevel: grade_level,
+        textContent: cleanText,
+        studentNote: cleanNote,
+        evidenceImage: parsedImage ? parsedImage.normalizedDataUrl : null,
+        pipelineResult,
+      });
+
+      sendSseEvent(res, 'stage', {
+        step: 'done',
+        label: 'Hoàn tất phân tích & đã cấp Mã Tra Cứu Ẩn Danh',
+        percent: 100,
+        elapsedMs: elapsed(),
+      });
+      sendSseEvent(res, 'done', {
+        ok: true,
+        latencyMs: elapsed(),
+        cached: pipelineResult.cached,
+        usedFallback: pipelineResult.usedFallback,
+        modelUsed: pipelineResult.modelUsed,
+        ocrText: pipelineResult.ocrText,
+        ocrMeta: pipelineResult.ocrMeta,
+        deduplication: {
+          isDuplicate: pipelineResult.isDuplicate,
+          duplicateOfTokenId: pipelineResult.duplicateOfTokenId,
+          reason: pipelineResult.duplicateReason,
+          similarity: pipelineResult.similarityScore,
+        },
+        analysis: pipelineResult.analysis,
+        report: {
+          tokenId: report.tokenId,
+          gradeLevel: report.gradeLevel,
+          riskLevel: report.riskLevel,
+          urgentAlert: report.urgentAlert,
+          category: report.category,
+          status: report.status,
+          isDuplicate: report.isDuplicate,
+          duplicateOfTokenId: report.duplicateOfTokenId,
+          ocrText: report.ocrText,
+          createdAt: report.createdAt,
+        },
+      });
+      return res.end();
+    } catch (error) {
+      if (abortController.signal.aborted) return res.end();
+      sendSseEvent(res, 'error', {
+        ok: false,
+        status: 500,
+        code: 'SUBMIT_ERROR',
+        error: 'Không thể lưu báo cáo lúc này, vui lòng thử lại.',
+      });
+      return res.end();
+    }
+  });
+
+  // Hỗ trợ endpoint /api/tickets (2-step) tương thích gọn gàng
+  app.post('/api/tickets', async (req, res, next) => {
+    const parsedBody = CreateTicketSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: 'Thông tin hồ sơ không đầy đủ hoặc không hợp lệ.',
+      });
+    }
+
+    const { grade_level, reported_text, ocr_text, student_note, evidence_image, analysis } =
+      parsedBody.data;
+
+    let parsedImage = null;
+    if (evidence_image) {
+      try {
+        parsedImage = parseImageDataUrl(evidence_image, MAX_STORED_IMAGE_BYTES);
+      } catch (err) {
+        return res.status(err.status || 400).json({
+          ok: false,
+          code: 'INVALID_IMAGE',
+          error: err.message,
+        });
+      }
+    }
+
+    if (!reported_text.trim() && !parsedImage && !student_note.trim()) {
       return res.status(400).json({
         ok: false,
         code: 'EMPTY_REPORT',
@@ -1198,67 +1146,87 @@ function createApp(options = {}) {
       });
     }
 
-    const ticket = db.createTicket({
-      grade_level,
-      reported_text: reported_text.trim(),
-      student_note: student_note.trim(),
-      evidence_image: normalizedImage,
-      risk_level: analysis.risk_level,
-      category: analysis.category,
-      confidence_score: analysis.confidence_score,
-      evidence_excerpt: analysis.evidence_excerpt || '',
-      detected_signals: analysis.detected_signals,
-      legal_psych_impact: analysis.legal_psych_impact || '',
-      psychological_first_aid: analysis.psychological_first_aid,
-      actionable_steps: analysis.actionable_steps,
-    });
+    try {
+      const imageHash = parsedImage ? computeSha256(parsedImage.buffer) : null;
+      let imagePerceptualHash = null;
+      if (parsedImage) {
+        try {
+          imagePerceptualHash = await computeImageDHash(parsedImage.buffer);
+        } catch {
+          imagePerceptualHash = null;
+        }
+      }
+      const combined = `${reported_text.trim()}\n${ocr_text.trim()}`.trim();
+      const contentHash = computeContentHash(combined);
+      const contentTokens = tokenizeText(combined);
 
-    return res.status(201).json({
-      ok: true,
-      ticket: {
-        ticket_code: ticket.ticket_code,
-        grade_level: ticket.grade_level,
-        risk_level: ticket.risk_level,
-        category: ticket.category,
-        status: ticket.status,
-        created_at: ticket.created_at,
-      },
-    });
+      const report = await persistReportAndBroadcast({
+        gradeLevel: grade_level,
+        textContent: reported_text.trim(),
+        studentNote: student_note.trim(),
+        evidenceImage: parsedImage ? parsedImage.normalizedDataUrl : null,
+        pipelineResult: {
+          ocrText: ocr_text.trim(),
+          imageHash,
+          imagePerceptualHash,
+          contentHash,
+          contentTokens,
+          isDuplicate: false,
+          duplicateOfTokenId: null,
+          duplicateReason: null,
+          analysis,
+        },
+      });
+
+      return res.status(201).json({
+        ok: true,
+        report,
+        ticket: report,
+      });
+    } catch (err) {
+      return next(err);
+    }
   });
 
-  app.get('/api/tickets/:code', (req, res) => {
-    const code = String(req.params.code || '').trim().toUpperCase();
-    if (!TICKET_CODE_REGEX.test(code)) {
+  async function handleGetReportByToken(req, res, next) {
+    const tokenId = String(req.params.tokenId || req.params.code || '').trim().toUpperCase();
+    if (!TOKEN_ID_REGEX.test(tokenId)) {
       return res.status(400).json({
         ok: false,
-        code: 'INVALID_TICKET_CODE',
-        error: 'Mã hồ sơ không đúng định dạng (ví dụ: SH-8F3K2P).',
+        code: 'INVALID_TOKEN_ID',
+        error: 'Mã tra cứu không đúng định dạng (ví dụ: SH-8F3K2P9A).',
       });
     }
-
-    const result = db.getTicketWithMessages(code);
-    if (!result) {
-      return res.status(404).json({
-        ok: false,
-        code: 'NOT_FOUND',
-        error: 'Không tìm thấy hồ sơ với mã này. Vui lòng kiểm tra lại.',
+    try {
+      const result = await db.getReportWithMessages(tokenId);
+      if (!result) {
+        return res.status(404).json({
+          ok: false,
+          code: 'NOT_FOUND',
+          error: 'Không tìm thấy hồ sơ với mã tra cứu này.',
+        });
+      }
+      return res.json({
+        ok: true,
+        report: result.report,
+        ticket: result.report,
+        messages: result.messages,
       });
+    } catch (err) {
+      return next(err);
     }
+  }
 
-    return res.json({
-      ok: true,
-      ticket: result.ticket,
-      messages: result.messages,
-    });
-  });
+  app.get('/api/reports/:tokenId', handleGetReportByToken);
+  app.get('/api/tickets/:code', handleGetReportByToken);
 
-  app.post('/api/tickets/:code/messages', (req, res) => {
-    const code = String(req.params.code || '').trim().toUpperCase();
-    if (!TICKET_CODE_REGEX.test(code)) {
+  async function handleStudentPostMessage(req, res, next) {
+    const tokenId = String(req.params.tokenId || req.params.code || '').trim().toUpperCase();
+    if (!TOKEN_ID_REGEX.test(tokenId)) {
       return res.status(400).json({
         ok: false,
-        code: 'INVALID_TICKET_CODE',
-        error: 'Mã hồ sơ không đúng định dạng (ví dụ: SH-8F3K2P).',
+        code: 'INVALID_TOKEN_ID',
+        error: 'Mã tra cứu không đúng định dạng.',
       });
     }
 
@@ -1271,23 +1239,56 @@ function createApp(options = {}) {
       });
     }
 
-    const added = db.addMessage(code, 'STUDENT', parsed.data.content);
-    if (!added) {
-      return res.status(404).json({
-        ok: false,
-        code: 'NOT_FOUND',
-        error: 'Không tìm thấy hồ sơ với mã này.',
+    try {
+      const added = await db.addMessage(tokenId, 'STUDENT', parsed.data.content);
+      if (!added) {
+        return res.status(404).json({
+          ok: false,
+          code: 'NOT_FOUND',
+          error: 'Không tìm thấy hồ sơ với mã này.',
+        });
+      }
+
+      let aiMessage = null;
+      if (parsed.data.askAi) {
+        let aiReply = buildInstantChatFirstAid(parsed.data.content);
+        if (apiKeyPool.hasKeys() || hasCustomAiRunner) {
+          try {
+            const chatRes = await aiRunner.chat({
+              message: parsed.data.content,
+              history: [],
+            });
+            if (chatRes?.reply) aiReply = chatRes.reply;
+          } catch {
+            // Giữ nguyên phản hồi sơ cứu tức thì nếu Cloud AI bận
+          }
+        }
+        const addedAi = await db.addMessage(tokenId, 'AI', aiReply);
+        aiMessage = addedAi?.message || null;
+      }
+
+      broadcastCounselorEvent('student_message', {
+        tokenId,
+        status: added.status,
+        updatedAt: added.updatedAt,
       });
+
+      return res.status(201).json({
+        ok: true,
+        message: added.message,
+        aiMessage,
+        status: added.status,
+        updatedAt: added.updatedAt,
+      });
+    } catch (err) {
+      return next(err);
     }
+  }
 
-    return res.status(201).json({
-      ok: true,
-      message: added.message,
-      status: added.status,
-      updated_at: added.updated_at,
-    });
-  });
+  app.post('/api/reports/:tokenId/messages', handleStudentPostMessage);
+  app.post('/api/tickets/:code/messages', handleStudentPostMessage);
 
+  // ==================== TRỢ LÝ AI SƠ CỨU TÂM LÝ 24/7 (CHAT) ====================
   app.post('/api/chat', async (req, res) => {
     const startedAt = Date.now();
     const parsed = ChatRequestSchema.safeParse(req.body);
@@ -1299,36 +1300,40 @@ function createApp(options = {}) {
       });
     }
 
-    const apiKey = resolveServerApiKey();
-    if (!apiKey) {
-      return res.status(503).json({
-        ok: false,
-        code: 'MISSING_API_KEY',
-        error:
-          'Dịch vụ Trợ lý AI trên máy chủ chưa được cấu hình GEMINI_API_KEY trong tệp .env. Vui lòng liên hệ quản trị viên hệ thống.',
+    const instantFirstAid = buildInstantChatFirstAid(parsed.data.message);
+    if (!apiKeyPool.hasKeys() && !hasCustomAiRunner) {
+      return res.json({
+        ok: true,
+        usedFallback: true,
+        latencyMs: Date.now() - startedAt,
+        modelUsed: 'local-firstaid-24x7',
+        reply: instantFirstAid,
+        interactionId: null,
       });
     }
 
     try {
       const result = await aiRunner.chat({
-        apiKey,
         message: parsed.data.message,
         previousInteractionId: parsed.data.previousInteractionId || null,
         history: parsed.data.history || [],
       });
       return res.json({
         ok: true,
+        usedFallback: false,
         latencyMs: Date.now() - startedAt,
         modelUsed: result.modelUsed || geminiModel,
         reply: result.reply,
         interactionId: result.interactionId,
       });
-    } catch (error) {
-      const mapped = classifyGeminiError(error);
-      return res.status(mapped.status).json({
-        ok: false,
-        code: mapped.code,
-        error: mapped.message,
+    } catch {
+      return res.json({
+        ok: true,
+        usedFallback: true,
+        latencyMs: Date.now() - startedAt,
+        modelUsed: 'local-firstaid-24x7',
+        reply: instantFirstAid,
+        interactionId: null,
       });
     }
   });
@@ -1344,24 +1349,33 @@ function createApp(options = {}) {
       });
     }
 
-    const apiKey = resolveServerApiKey();
-    if (!apiKey) {
-      return res.status(503).json({
-        ok: false,
-        code: 'MISSING_API_KEY',
-        error:
-          'Dịch vụ Trợ lý AI trên máy chủ chưa được cấu hình GEMINI_API_KEY trong tệp .env. Vui lòng liên hệ quản trị viên hệ thống.',
-      });
-    }
-
     initSseResponse(res);
     const abortController = attachSseAbort(res);
+    const instantFirstAid = buildInstantChatFirstAid(parsed.data.message);
+
+    // Phát ngay sơ cứu tức thì ở 0ms (0 giây chờ đợi)
+    sendSseEvent(res, 'instant', {
+      reply: instantFirstAid,
+      latencyMs: Date.now() - startedAt,
+    });
+
+    if (!apiKeyPool.hasKeys() && !hasCustomAiRunner) {
+      sendSseEvent(res, 'delta', { text: instantFirstAid });
+      sendSseEvent(res, 'done', {
+        ok: true,
+        usedFallback: true,
+        latencyMs: Date.now() - startedAt,
+        modelUsed: 'local-firstaid-24x7',
+        reply: instantFirstAid,
+        interactionId: null,
+      });
+      return res.end();
+    }
 
     try {
       let result;
       if (typeof aiRunner.chatStream === 'function') {
         result = await aiRunner.chatStream({
-          apiKey,
           message: parsed.data.message,
           previousInteractionId: parsed.data.previousInteractionId || null,
           history: parsed.data.history || [],
@@ -1372,7 +1386,6 @@ function createApp(options = {}) {
         });
       } else {
         result = await aiRunner.chat({
-          apiKey,
           message: parsed.data.message,
           previousInteractionId: parsed.data.previousInteractionId || null,
           history: parsed.data.history || [],
@@ -1383,128 +1396,244 @@ function createApp(options = {}) {
       if (abortController.signal.aborted) return res.end();
       sendSseEvent(res, 'done', {
         ok: true,
+        usedFallback: false,
         latencyMs: Date.now() - startedAt,
         modelUsed: result.modelUsed || geminiModel,
         reply: result.reply,
         interactionId: result.interactionId,
       });
       return res.end();
-    } catch (error) {
+    } catch {
       if (abortController.signal.aborted) return res.end();
-      const mapped = classifyGeminiError(error);
-      sendSseEvent(res, 'error', {
-        ok: false,
-        status: mapped.status,
-        code: mapped.code,
-        error: mapped.message,
+      sendSseEvent(res, 'delta', { text: instantFirstAid });
+      sendSseEvent(res, 'done', {
+        ok: true,
+        usedFallback: true,
+        latencyMs: Date.now() - startedAt,
+        modelUsed: 'local-firstaid-24x7',
+        reply: instantFirstAid,
+        interactionId: null,
       });
       return res.end();
     }
   });
 
-  // --- Phân hệ B: Không gian Tổ Tư vấn Tâm lý (Protected by PIN -> Bearer Token) ---
-  app.post('/api/counselor/login', (req, res) => {
-    const pin = String(req.body?.pin || '').trim();
-    if (!pin) {
-      return res.status(400).json({
-        ok: false,
-        code: 'MISSING_PIN',
-        error: 'Vui lòng nhập mã PIN Tổ Tư vấn.',
-      });
-    }
-
-    if (!constantTimeEquals(pin, adminPin)) {
-      return res.status(401).json({
-        ok: false,
-        code: 'INVALID_PIN',
-        error: 'Mã PIN không chính xác. Vui lòng thử lại.',
-      });
-    }
-
-    return res.json({
-      ok: true,
-      token: signCounselorToken(),
-      expiresInSeconds: 12 * 60 * 60,
-    });
-  });
-
-  app.get('/api/counselor/dashboard', requireCounselor, (req, res) => {
-    const statusFilter = String(req.query.status || '').trim().toUpperCase();
-    const tickets = db.listTicketsPrioritized(statusFilter);
-    const analytics = db.getAnalytics();
-    res.json({
-      ok: true,
-      analytics,
-      tickets,
-    });
-  });
-
-  app.get('/api/counselor/tickets/:code', requireCounselor, (req, res) => {
-    const code = String(req.params.code || '').trim().toUpperCase();
-    if (!TICKET_CODE_REGEX.test(code)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_TICKET_CODE',
-        error: 'Mã hồ sơ không hợp lệ.',
-      });
-    }
-
-    const result = db.getTicketWithMessages(code);
-    if (!result) {
-      return res.status(404).json({
-        ok: false,
-        code: 'NOT_FOUND',
-        error: 'Không tìm thấy hồ sơ.',
-      });
-    }
-
-    return res.json({
-      ok: true,
-      ticket: result.ticket,
-      messages: result.messages,
-    });
-  });
-
-  app.patch('/api/counselor/tickets/:code/status', requireCounselor, (req, res) => {
-    const code = String(req.params.code || '').trim().toUpperCase();
-    if (!TICKET_CODE_REGEX.test(code)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_TICKET_CODE',
-        error: 'Mã hồ sơ không hợp lệ.',
-      });
-    }
-
-    const parsed = StatusUpdateSchema.safeParse(req.body);
+  // ==================== PHÂN HỆ B: AUTHENTICATION & RBAC ====================
+  app.post('/api/auth/login', async (req, res, next) => {
+    const parsed = LoginSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
         ok: false,
         code: 'VALIDATION_ERROR',
-        error: 'Trạng thái cập nhật không hợp lệ.',
+        error: parsed.error.issues[0]?.message || 'Thông tin đăng nhập không hợp lệ.',
       });
     }
 
-    const updated = db.updateTicketStatus(code, parsed.data.status);
-    if (!updated) {
-      return res.status(404).json({
+    const username = parsed.data.username.toLowerCase();
+    const limitStatus = loginLimiter.checkLimit(req, username);
+    if (!limitStatus.allowed) {
+      res.setHeader('Retry-After', String(limitStatus.retryAfterSeconds));
+      return res.status(429).json({
         ok: false,
-        code: 'NOT_FOUND',
-        error: 'Không tìm thấy hồ sơ.',
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: limitStatus.retryAfterSeconds,
+        error: `Bạn đã đăng nhập sai quá nhiều lần. Vui lòng thử lại sau ${Math.ceil(
+          limitStatus.retryAfterSeconds / 60
+        )} phút.`,
       });
     }
 
-    return res.json({
-      ok: true,
-      ticket: updated,
+    try {
+      const user = await db.getUserByUsername(username);
+      if (!user) {
+        loginLimiter.recordFailure(req, username);
+        return res.status(401).json({
+          ok: false,
+          code: 'INVALID_CREDENTIALS',
+          error: 'Tên đăng nhập hoặc mật khẩu không chính xác.',
+        });
+      }
+
+      if (!user.isActive) {
+        return res.status(403).json({
+          ok: false,
+          code: 'ACCOUNT_LOCKED',
+          error: 'Tài khoản này đang bị khóa. Vui lòng liên hệ Tổ trưởng Tổ tư vấn.',
+        });
+      }
+
+      const passwordOk = await verifyPassword(parsed.data.password, user.passwordHash);
+      if (!passwordOk) {
+        loginLimiter.recordFailure(req, username);
+        return res.status(401).json({
+          ok: false,
+          code: 'INVALID_CREDENTIALS',
+          error: 'Tên đăng nhập hoặc mật khẩu không chính xác.',
+        });
+      }
+
+      loginLimiter.resetLimit(req, username);
+      await db.updateUserLastLogin(user.id);
+      const refreshed = (await db.getUserById(user.id)) || user;
+      const { passwordHash: _ignored, ...safeUser } = refreshed;
+
+      const token = signAuthToken(safeUser, jwtSecret);
+      setAuthCookie(res, token, req);
+
+      return res.json({
+        ok: true,
+        token,
+        expiresInSeconds: JWT_EXPIRES_SECONDS,
+        user: safeUser,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearAuthCookie(res, req);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req, res) => {
+    res.json({ ok: true, user: req.user });
+  });
+
+  // ==================== COUNSELOR & ADMIN DASHBOARD ====================
+  app.get('/api/counselor/alerts/stream', requireAuth, async (req, res) => {
+    initSseResponse(res);
+    const subscriber = { res, user: req.user };
+    alertSubscribers.add(subscriber);
+
+    try {
+      const analytics = await db.getAnalytics();
+      sendSseEvent(res, 'connected', {
+        ok: true,
+        urgentActiveCount: analytics.urgentActiveCount || 0,
+      });
+    } catch {
+      sendSseEvent(res, 'connected', { ok: true, urgentActiveCount: 0 });
+    }
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(heartbeat);
+        alertSubscribers.delete(subscriber);
+        return;
+      }
+      res.write(': keepalive\n\n');
+    }, 25000);
+    heartbeat.unref?.();
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      alertSubscribers.delete(subscriber);
     });
   });
 
-  app.post('/api/counselor/tickets/:code/messages', requireCounselor, (req, res) => {
-    const code = String(req.params.code || '').trim().toUpperCase();
-    if (!TICKET_CODE_REGEX.test(code)) {
+  app.get('/api/counselor/dashboard', requireAuth, async (req, res, next) => {
+    try {
+      const statusFilter = String(req.query.status || '').trim().toLowerCase();
+      const riskFilter = req.query.riskLevel ? Number(req.query.riskLevel) : null;
+      const [reports, analytics] = await Promise.all([
+        db.listReportsPrioritized({ status: statusFilter, riskLevel: riskFilter }),
+        db.getAnalytics(),
+      ]);
+
+      res.json({
+        ok: true,
+        user: req.user,
+        analytics,
+        reports,
+        tickets: reports,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  async function handleCounselorGetReport(req, res, next) {
+    const tokenId = String(req.params.tokenId || req.params.code || '').trim().toUpperCase();
+    if (!TOKEN_ID_REGEX.test(tokenId)) {
       return res.status(400).json({
         ok: false,
-        code: 'INVALID_TICKET_CODE',
+        code: 'INVALID_TOKEN_ID',
+        error: 'Mã hồ sơ không hợp lệ.',
+      });
+    }
+    try {
+      const result = await db.getReportWithMessages(tokenId);
+      if (!result) {
+        return res.status(404).json({
+          ok: false,
+          code: 'NOT_FOUND',
+          error: 'Không tìm thấy hồ sơ.',
+        });
+      }
+      return res.json({
+        ok: true,
+        report: result.report,
+        ticket: result.report,
+        messages: result.messages,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  }
+
+  app.get('/api/counselor/reports/:tokenId', requireAuth, handleCounselorGetReport);
+  app.get('/api/counselor/tickets/:code', requireAuth, handleCounselorGetReport);
+
+  async function handleCounselorUpdateStatus(req, res, next) {
+    const tokenId = String(req.params.tokenId || req.params.code || '').trim().toUpperCase();
+    if (!TOKEN_ID_REGEX.test(tokenId)) {
+      return res.status(400).json({
+        ok: false,
+        code: 'INVALID_TOKEN_ID',
+        error: 'Mã hồ sơ không hợp lệ.',
+      });
+    }
+
+    const parsed = StatusUpdateSchema.safeParse({
+      status: String(req.body?.status || '').trim().toLowerCase(),
+    });
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: 'Trạng thái cập nhật không hợp lệ (pending, in_progress, resolved).',
+      });
+    }
+
+    try {
+      const updated = await db.updateReportStatus(tokenId, parsed.data.status, req.user.username);
+      if (!updated) {
+        return res.status(404).json({
+          ok: false,
+          code: 'NOT_FOUND',
+          error: 'Không tìm thấy hồ sơ.',
+        });
+      }
+      broadcastCounselorEvent('status_changed', {
+        tokenId: updated.tokenId,
+        status: updated.status,
+      });
+      return res.json({ ok: true, report: updated, ticket: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+
+  app.patch('/api/counselor/reports/:tokenId/status', requireAuth, handleCounselorUpdateStatus);
+  app.patch('/api/counselor/tickets/:code/status', requireAuth, handleCounselorUpdateStatus);
+
+  async function handleCounselorPostMessage(req, res, next) {
+    const tokenId = String(req.params.tokenId || req.params.code || '').trim().toUpperCase();
+    if (!TOKEN_ID_REGEX.test(tokenId)) {
+      return res.status(400).json({
+        ok: false,
+        code: 'INVALID_TOKEN_ID',
         error: 'Mã hồ sơ không hợp lệ.',
       });
     }
@@ -1518,21 +1647,159 @@ function createApp(options = {}) {
       });
     }
 
-    const added = db.addMessage(code, 'COUNSELOR', parsed.data.content);
-    if (!added) {
-      return res.status(404).json({
+    try {
+      const rolePrefix = req.user.role === 'SUPER_ADMIN' ? 'Tổ trưởng' : 'Tư vấn viên';
+      const added = await db.addMessage(tokenId, 'COUNSELOR', parsed.data.content, {
+        senderLabel: `${req.user.fullName} (${rolePrefix})`,
+        counselorUsername: req.user.username,
+      });
+      if (!added) {
+        return res.status(404).json({
+          ok: false,
+          code: 'NOT_FOUND',
+          error: 'Không tìm thấy hồ sơ.',
+        });
+      }
+
+      broadcastCounselorEvent('counselor_message', {
+        tokenId,
+        status: added.status,
+        updatedAt: added.updatedAt,
+      });
+
+      return res.status(201).json({
+        ok: true,
+        message: added.message,
+        status: added.status,
+        assignedCounselor: added.assignedCounselor,
+        updatedAt: added.updatedAt,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  }
+
+  app.post('/api/counselor/reports/:tokenId/messages', requireAuth, handleCounselorPostMessage);
+  app.post('/api/counselor/tickets/:code/messages', requireAuth, handleCounselorPostMessage);
+
+  // ==================== SUPER_ADMIN ONLY: QUẢN LÝ TÀI KHOẢN TƯ VẤN VIÊN ====================
+  app.get('/api/admin/users', requireAuth, requireRole('SUPER_ADMIN'), async (_req, res, next) => {
+    try {
+      const users = await db.listUsers();
+      res.json({ ok: true, users });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/users', requireAuth, requireRole('SUPER_ADMIN'), async (req, res, next) => {
+    const parsed = CreateUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
         ok: false,
-        code: 'NOT_FOUND',
-        error: 'Không tìm thấy hồ sơ.',
+        code: 'VALIDATION_ERROR',
+        error: parsed.error.issues[0]?.message || 'Thông tin tài khoản không hợp lệ.',
       });
     }
 
-    return res.status(201).json({
-      ok: true,
-      message: added.message,
-      status: added.status,
-      updated_at: added.updated_at,
-    });
+    try {
+      const passwordHash = await hashPassword(parsed.data.password);
+      const user = await db.createUser({
+        username: parsed.data.username,
+        passwordHash,
+        fullName: parsed.data.fullName,
+        role: parsed.data.role,
+        createdBy: req.user.username,
+      });
+      return res.status(201).json({ ok: true, user });
+    } catch (err) {
+      if (err.status) {
+        return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+      }
+      return next(err);
+    }
+  });
+
+  app.patch('/api/admin/users/:id', requireAuth, requireRole('SUPER_ADMIN'), async (req, res, next) => {
+    const parsed = UpdateUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: 'Thông tin cập nhật tài khoản không hợp lệ.',
+      });
+    }
+
+    if (String(req.params.id) === String(req.user.id) && parsed.data.isActive === false) {
+      return res.status(400).json({
+        ok: false,
+        code: 'SELF_LOCK_FORBIDDEN',
+        error: 'Không thể tự khóa tài khoản đang đăng nhập.',
+      });
+    }
+
+    try {
+      const updated = await db.updateUser(req.params.id, parsed.data);
+      if (!updated) {
+        return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
+      }
+      return res.json({ ok: true, user: updated });
+    } catch (err) {
+      if (err.status) {
+        return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+      }
+      return next(err);
+    }
+  });
+
+  app.patch(
+    '/api/admin/users/:id/password',
+    requireAuth,
+    requireRole('SUPER_ADMIN'),
+    async (req, res, next) => {
+      const parsed = ResetPasswordSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: parsed.error.issues[0]?.message || 'Mật khẩu mới không hợp lệ.',
+        });
+      }
+
+      try {
+        const passwordHash = await hashPassword(parsed.data.password);
+        const updated = await db.updateUserPassword(req.params.id, passwordHash);
+        if (!updated) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
+        }
+        return res.json({ ok: true, user: updated });
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  app.delete('/api/admin/users/:id', requireAuth, requireRole('SUPER_ADMIN'), async (req, res, next) => {
+    if (String(req.params.id) === String(req.user.id)) {
+      return res.status(400).json({
+        ok: false,
+        code: 'SELF_DELETE_FORBIDDEN',
+        error: 'Không thể tự xóa tài khoản đang đăng nhập.',
+      });
+    }
+
+    try {
+      const deleted = await db.deleteUser(req.params.id);
+      if (!deleted) {
+        return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
+      }
+      return res.json({ ok: true, user: deleted });
+    } catch (err) {
+      if (err.status) {
+        return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+      }
+      return next(err);
+    }
   });
 
   app.use('/api', (_req, res) => {
@@ -1543,12 +1810,15 @@ function createApp(options = {}) {
     });
   });
 
-  // Fallback SPA route
+  // Phân tách rõ ràng 2 phân hệ theo route
+  app.get(['/admin', '/admin/{*splat}', '/counselor', '/counselor/{*splat}'], (_req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'admin.html'));
+  });
+
   app.get('/{*splat}', (_req, res) => {
     res.sendFile(path.join(__dirname, 'public', 'index.html'));
   });
 
-  // Global error handler
   app.use((err, _req, res, _next) => {
     if (err && err.type === 'entity.too.large') {
       return res.status(413).json({
@@ -1559,33 +1829,66 @@ function createApp(options = {}) {
     }
     return res.status(err?.status || 500).json({
       ok: false,
-      code: 'INTERNAL_ERROR',
-      error: 'Đã xảy ra lỗi hệ thống. Vui lòng thử lại.',
+      code: err?.code || 'INTERNAL_ERROR',
+      error: err?.status ? err.message : 'Đã xảy ra lỗi hệ thống. Vui lòng thử lại.',
     });
   });
 
-  return { app, db };
+  return { app, db, ocrService, apiKeyPool };
 }
 
-if (require.main === module) {
+async function startServer() {
   const PORT = Number(process.env.PORT || 3000);
-  const { app, db } = createApp();
+  const db = await connectMongoDatabase(process.env.MONGODB_URI);
+
+  const seedResult = await db.seedDefaultSuperAdmin({
+    username: process.env.DEFAULT_ADMIN_USER,
+    password: process.env.DEFAULT_ADMIN_PASS,
+    fullName: 'Tổ trưởng Tổ tư vấn',
+  });
+  if (seedResult.seeded) {
+    console.log(`[Auth] Đã tự động khởi tạo tài khoản SUPER_ADMIN mặc định: ${seedResult.user.username}`);
+  } else if (seedResult.skippedReason === 'MISSING_DEFAULT_ADMIN_ENV') {
+    console.warn(
+      '[Auth] Cảnh báo: DB chưa có SUPER_ADMIN và chưa cấu hình DEFAULT_ADMIN_USER / DEFAULT_ADMIN_PASS trong môi trường.'
+    );
+  }
+
+  const rawKeys = process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || '';
+  const keyCount = parseGeminiApiKeys(rawKeys).length;
+  const { app, ocrService } = createApp({ db });
+
   const server = app.listen(PORT, () => {
     console.log(
-      `SafeSchool AI (Lá chắn Số Học đường) đang chạy tại http://localhost:${PORT} | Model: ${DEFAULT_MODEL}`
+      `SafeSchool AI đang chạy tại http://localhost:${PORT} | DB: MongoDB | Model: ${resolveDefaultModel()} | API Keys Pool: ${keyCount}`
     );
   });
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
 
-  const shutdown = () => {
-    server.close(() => {
-      db.close();
+  const shutdown = async () => {
+    server.closeAllConnections?.();
+    server.close(async () => {
+      await ocrService.terminate();
+      await db.close();
       process.exit(0);
     });
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  return { server, app, db, ocrService };
 }
 
-module.exports = { createApp, parseImageDataUrl, ANALYSIS_RESPONSE_SCHEMA };
+if (require.main === module) {
+  startServer().catch((err) => {
+    console.error('[SafeSchool AI] Khởi động thất bại:', err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  createApp,
+  startServer,
+  parseImageDataUrl,
+  ANALYSIS_RESPONSE_SCHEMA,
+};

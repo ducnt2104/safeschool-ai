@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    (function () {
+      var meta = document.querySelector('meta[name="color-scheme"]');
+      var stored = null;
+      try {
+        stored = localStorage.getItem('safeschool_theme');
+      } catch (e) {}
+      var isDark = stored === 'dark' || (stored !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.classList.toggle('dark', isDark);
+      document.documentElement.classList.toggle('light', !isDark);
+      if (meta) {
+        meta.content = (stored === 'dark' || stored === 'light') ? stored : 'light dark';
+      }
+    })();
+  </script>
+  <meta name="description" content="SafeSchool AI — Cổng Tổ Tư vấn Tâm lý & Quản trị RBAC (Trường THPT Tôn Đức Thắng, Thành phố Đồng Nai).">
+  <title>SafeSchool AI — Cổng Tổ Tư vấn &amp; Quản trị RBAC</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="shortcut icon" href="/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/tailwind.css">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B1120] dark:text-[#F1F5F9]">
+  <a href="#main-content" class="skip-link">Chuyển đến nội dung chính</a>
+
+  <p class="visually-hidden" id="sr-announcer-label">Thông báo trạng thái hệ thống</p>
+  <div id="sr-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  <div id="toast-region" class="toast-region" role="region" aria-label="Thông báo"></div>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-group">
+        <div class="brand-mark brand-mark-svg" aria-hidden="true">
+          <img src="/logo.svg" alt="" width="40" height="40">
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">SafeSchool AI · Tổ Tư vấn</span>
+          <span class="brand-subtitle">Cổng Điều phối Tâm lý &amp; Quản trị RBAC · THPT Tôn Đức Thắng</span>
+        </div>
+      </div>
+
+      <nav class="header-actions" aria-label="Điều hướng quản trị">
+        <span id="admin-user-pill" class="user-role-pill" hidden>
+          <i data-lucide="user-check" aria-hidden="true"></i>
+          <span id="admin-user-display"></span>
+        </span>
+
+        <button type="button" id="btn-sound-toggle" class="btn btn-secondary btn-sm" hidden aria-pressed="true" title="Bật/tắt âm thanh cảnh báo khẩn cấp">
+          <i data-lucide="volume-2" aria-hidden="true"></i>
+          <span class="hide-on-xs" id="sound-toggle-label">Âm báo: Bật</span>
+        </button>
+
+        <a href="/" class="portal-link-btn" title="Quay về Cổng Học sinh Ẩn danh">
+          <i data-lucide="shield-check" aria-hidden="true"></i>
+          <span>Cổng Học sinh</span>
+        </a>
+
+        <button
+          type="button"
+          id="btn-theme-toggle"
+          class="theme-toggle-btn"
+          aria-pressed="false"
+          aria-label="Chuyển sang chế độ Tối"
+          title="Chuyển đổi Giao diện Sáng / Tối"
+        >
+          <i data-lucide="moon" class="theme-icon-to-dark" aria-hidden="true"></i>
+          <i data-lucide="sun" class="theme-icon-to-light" aria-hidden="true"></i>
+          <span class="theme-btn-label" id="theme-toggle-label">Tối</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" class="main-shell" tabindex="-1">
+    <div class="container">
+      <!-- ==================== MÀN HÌNH ĐĂNG NHẬP RBAC ==================== -->
+      <section id="admin-login-gate" class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155] auth-gate-card" aria-labelledby="login-gate-heading">
+        <div class="empty-illustration" aria-hidden="true">
+          <i data-lucide="lock-keyhole"></i>
+        </div>
+        <h1 id="login-gate-heading">Đăng nhập Tổ Tư vấn &amp; Quản trị</h1>
+        <p class="auth-gate-desc">
+          Khu vực bảo mật cao dành cho Tổ trưởng Tổ tư vấn (<code>SUPER_ADMIN</code>) và Giáo viên / Cán bộ Đoàn (<code>COUNSELOR</code>).
+        </p>
+
+        <form id="admin-login-form" class="login-form-box" novalidate>
+          <div class="form-group text-left">
+            <label for="login-username">Tên đăng nhập</label>
+            <input
+              type="text"
+              id="login-username"
+              name="username"
+              autocomplete="username"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="Ví dụ: admin hoặc giaovien01"
+              required
+            >
+          </div>
+
+          <div class="form-group text-left">
+            <label for="login-password">Mật khẩu</label>
+            <div class="password-input-wrap">
+              <input
+                type="password"
+                id="login-password"
+                name="password"
+                autocomplete="current-password"
+                placeholder="Nhập mật khẩu bảo mật..."
+                required
+              >
+              <button type="button" id="btn-toggle-login-pw" class="btn-icon-toggle" aria-label="Hiện hoặc ẩn mật khẩu">
+                <i data-lucide="eye" aria-hidden="true"></i>
+              </button>
+            </div>
+          </div>
+
+          <div id="login-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
+
+          <button type="submit" id="btn-login-submit" class="btn btn-primary btn-lg btn-block">
+            <i data-lucide="log-in" aria-hidden="true"></i>
+            <span>Đăng nhập an toàn</span>
+          </button>
+        </form>
+      </section>
+
+      <!-- ==================== KHÔNG GIAN LÀM VIỆC SAU XÁC THỰC ==================== -->
+      <section id="admin-workspace" hidden aria-label="Bảng điều khiển Tổ Tư vấn">
+        <!-- Real-time Alert Banner cho Mức 3 (Báo động đỏ) -->
+        <div id="urgent-alert-banner" class="urgent-alert-banner" role="alert" hidden>
+          <div class="urgent-alert-left">
+            <span class="urgent-siren-badge">
+              <i data-lucide="siren" aria-hidden="true"></i>
+              <span>BÁO ĐỘNG ĐỎ · MỨC 3</span>
+            </span>
+            <p id="urgent-alert-text">
+              Có hồ sơ khẩn cấp đang chờ can thiệp ngay lập tức!
+            </p>
+          </div>
+          <div class="urgent-alert-actions">
+            <button type="button" id="btn-jump-urgent" class="btn btn-danger-solid btn-sm">
+              <i data-lucide="zap" aria-hidden="true"></i>
+              <span>Xem ca khẩn cấp ngay</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="dashboard-topbar">
+          <div>
+            <h1>Điều phối Hỗ trợ Học đường (3 Cấp độ Rủi ro)</h1>
+            <p>Ưu tiên tự động từ Mức 3 (Khẩn cấp) → Mức 2 (Trung bình) → Mức 1 (Thấp) · Dữ liệu MongoDB thời gian thực</p>
+          </div>
+          <div class="dashboard-actions">
+            <button type="button" id="btn-export-csv" class="btn btn-secondary btn-sm">
+              <i data-lucide="file-spreadsheet" aria-hidden="true"></i>
+              <span>Xuất CSV</span>
+            </button>
+            <button type="button" id="btn-print-report" class="btn btn-secondary btn-sm">
+              <i data-lucide="printer" aria-hidden="true"></i>
+              <span>In báo cáo</span>
+            </button>
+            <button type="button" id="btn-refresh-dashboard" class="btn btn-secondary btn-sm">
+              <i data-lucide="refresh-cw" aria-hidden="true"></i>
+              <span>Đồng bộ</span>
+            </button>
+            <button type="button" id="btn-admin-logout" class="btn btn-ghost btn-sm">
+              <i data-lucide="log-out" aria-hidden="true"></i>
+              <span>Đăng xuất</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Thanh Tab RBAC -->
+        <div class="student-tabs" role="tablist" aria-label="Phân mục quản trị">
+          <button type="button" role="tab" id="tab-admin-reports" class="tab-btn is-active" aria-selected="true" aria-controls="panel-admin-reports">
+            <i data-lucide="inbox" aria-hidden="true"></i>
+            <span>Hồ sơ &amp; Cảnh báo (<span id="tab-reports-count">0</span>)</span>
+          </button>
+          <button type="button" role="tab" id="tab-admin-users" class="tab-btn" aria-selected="false" aria-controls="panel-admin-users" hidden>
+            <i data-lucide="users" aria-hidden="true"></i>
+            <span>Quản lý Tài khoản Tư vấn viên</span>
+          </button>
+        </div>
+
+        <!-- TAB A: DASHBOARD BÁO CÁO & TRIAGE QUEUE -->
+        <div id="panel-admin-reports" role="tabpanel" aria-labelledby="tab-admin-reports">
+          <!-- 4 KPI Cards -->
+          <div class="kpi-grid" role="region" aria-label="Thống kê nhanh">
+            <div class="kpi-card dark:bg-[#1E293B] dark:border-[#334155]">
+              <span class="kpi-label">Tổng hồ sơ tiếp nhận</span>
+              <strong id="kpi-total" class="kpi-value tabular-nums">0</strong>
+            </div>
+            <div class="kpi-card kpi-critical dark:bg-[#1E293B] dark:border-[#334155]">
+              <span class="kpi-label">Mức 3 · Khẩn cấp chưa xong</span>
+              <strong id="kpi-urgent" class="kpi-value tabular-nums">0</strong>
+            </div>
+            <div class="kpi-card kpi-pending dark:bg-[#1E293B] dark:border-[#334155]">
+              <span class="kpi-label">Đang chờ tiếp nhận</span>
+              <strong id="kpi-pending" class="kpi-value tabular-nums">0</strong>
+            </div>
+            <div class="kpi-card kpi-resolved dark:bg-[#1E293B] dark:border-[#334155]">
+              <span class="kpi-label">Đã giải quyết</span>
+              <strong id="kpi-resolved" class="kpi-value tabular-nums">0</strong>
+            </div>
+          </div>
+
+          <!-- Biểu đồ Chart.js -->
+          <section class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155] analytics-section" aria-labelledby="analytics-heading">
+            <div class="section-header-inline">
+              <h2 id="analytics-heading"><i data-lucide="bar-chart-3" aria-hidden="true"></i> Thống kê xu hướng thời gian thực</h2>
+              <span class="badge-subtle" id="realtime-status-badge">Real-time SSE sẵn sàng</span>
+            </div>
+
+            <div id="analytics-empty-state" class="empty-state compact">
+              <div class="empty-illustration small" aria-hidden="true">
+                <i data-lucide="database"></i>
+              </div>
+              <p class="empty-message-exact">
+                Chưa có báo cáo nào trong cơ sở dữ liệu MongoDB.
+              </p>
+            </div>
+
+            <div id="analytics-charts-grid" class="charts-grid" hidden>
+              <figure class="chart-card">
+                <figcaption>Phân bố 3 cấp độ rủi ro</figcaption>
+                <div class="chart-canvas-wrap">
+                  <canvas id="chart-risk"></canvas>
+                </div>
+              </figure>
+              <figure class="chart-card">
+                <figcaption>Phân loại hành vi bắt nạt trực tuyến</figcaption>
+                <div class="chart-canvas-wrap">
+                  <canvas id="chart-category"></canvas>
+                </div>
+              </figure>
+            </div>
+          </section>
+
+          <!-- Hàng đợi & Khung Chi tiết -->
+          <div class="triage-split">
+            <section class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155] triage-list-card" aria-labelledby="triage-heading">
+              <div class="triage-header">
+                <h2 id="triage-heading"><i data-lucide="list-filter" aria-hidden="true"></i> Hàng đợi Triage Queue</h2>
+
+                <div class="filter-group">
+                  <span class="filter-label">Mức độ rủi ro:</span>
+                  <div class="filter-chips" id="risk-filter-chips" role="group" aria-label="Lọc theo mức độ rủi ro">
+                    <button type="button" class="filter-chip is-active" data-risk="">Tất cả mức</button>
+                    <button type="button" class="filter-chip chip-level-3" data-risk="3">Mức 3 · Khẩn cấp</button>
+                    <button type="button" class="filter-chip" data-risk="2">Mức 2 · Trung bình</button>
+                    <button type="button" class="filter-chip" data-risk="1">Mức 1 · Thấp</button>
+                  </div>
+                </div>
+
+                <div class="filter-group">
+                  <span class="filter-label">Trạng thái:</span>
+                  <div class="filter-chips" id="status-filter-chips" role="group" aria-label="Lọc theo trạng thái xử lý">
+                    <button type="button" class="filter-chip is-active" data-status="">Tất cả</button>
+                    <button type="button" class="filter-chip" data-status="pending">Chờ tiếp nhận</button>
+                    <button type="button" class="filter-chip" data-status="in_progress">Đang hỗ trợ</button>
+                    <button type="button" class="filter-chip" data-status="resolved">Đã giải quyết</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="triage-empty-state" class="empty-state compact">
+                <p>Không có hồ sơ nào khớp bộ lọc hiện tại.</p>
+              </div>
+
+              <div id="triage-queue-list" class="triage-list" role="list"></div>
+            </section>
+
+            <section id="counselor-detail-card" class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155] triage-detail-card" aria-label="Chi tiết hồ sơ đang xử lý">
+              <div id="counselor-detail-empty" class="empty-state">
+                <div class="empty-illustration" aria-hidden="true">
+                  <i data-lucide="inbox"></i>
+                </div>
+                <h3>Chọn một hồ sơ từ hàng đợi</h3>
+                <p>Nhấn vào mã <code>SH-XXXXXXXX</code> để xem nội dung, văn bản Local OCR, ảnh bằng chứng và chat 2 chiều với học sinh.</p>
+              </div>
+
+              <div id="counselor-detail-content" hidden>
+                <div class="mobile-back-row">
+                  <button type="button" id="btn-mobile-back-list" class="btn btn-secondary btn-sm">
+                    <i data-lucide="arrow-left" aria-hidden="true"></i>
+                    <span>Quay lại danh sách</span>
+                  </button>
+                </div>
+
+                <div class="thread-header">
+                  <div>
+                    <div class="thread-code-row">
+                      <code id="cd-code" class="ticket-code-pill"></code>
+                      <span id="cd-risk" class="risk-pill"></span>
+                      <span id="cd-grade" class="grade-pill"></span>
+                      <span id="cd-dup-badge" class="dedup-chip" hidden></span>
+                    </div>
+                    <h3 id="cd-category" class="thread-category"></h3>
+                    <p id="cd-meta" class="thread-meta"></p>
+                  </div>
+
+                  <div class="status-control-group">
+                    <label for="cd-status-select" class="visually-hidden">Trạng thái xử lý hồ sơ</label>
+                    <select id="cd-status-select" class="select-control">
+                      <option value="pending">Chờ tiếp nhận</option>
+                      <option value="in_progress">Đang hỗ trợ</option>
+                      <option value="resolved">Đã giải quyết</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="cd-report-box">
+                  <h4>Nội dung học sinh cung cấp</h4>
+                  <p id="cd-reported-text" class="quoted-report"></p>
+
+                  <div id="cd-ocr-wrap" hidden>
+                    <h4>Văn bản Local OCR trích xuất từ ảnh</h4>
+                    <pre id="cd-ocr-text" class="ocr-text-pre"></pre>
+                  </div>
+
+                  <div id="cd-evidence-wrap" class="evidence-thumb-wrap" hidden>
+                    <button type="button" id="btn-cd-view-image" class="thumb-btn">
+                      <img id="cd-evidence-img" src="" alt="Ảnh chụp màn hình đính kèm trong hồ sơ">
+                      <span>Phóng to ảnh bằng chứng</span>
+                    </button>
+                  </div>
+                </div>
+
+                <details class="summary-disclosure" open>
+                  <summary>Đánh giá chuyên môn từ Gemini AI</summary>
+                  <div class="disclosure-body">
+                    <p><strong>Trích đoạn trọng tâm:</strong> <span id="cd-excerpt"></span></p>
+                    <p><strong>Dấu hiệu phát hiện:</strong> <span id="cd-signals"></span></p>
+                    <p><strong>Khía cạnh tâm lý &amp; pháp lý:</strong> <span id="cd-legal-impact"></span></p>
+                    <p><strong>Sơ cứu AI đã hiển thị:</strong> <span id="cd-first-aid"></span></p>
+                  </div>
+                </details>
+
+                <div class="messages-wrap" id="counselor-messages-list" aria-live="polite" aria-label="Trao đổi 2 chiều với học sinh"></div>
+
+                <form id="counselor-reply-form" class="reply-form" novalidate>
+                  <label for="counselor-reply-input" class="visually-hidden">Phản hồi tư vấn gửi học sinh</label>
+                  <textarea
+                    id="counselor-reply-input"
+                    name="content"
+                    rows="2"
+                    maxlength="4000"
+                    enterkeyhint="send"
+                    placeholder="Nhập lời khuyên tư vấn gửi ẩn danh tới học sinh (Enter để gửi)..."
+                    required
+                  ></textarea>
+                  <button type="submit" id="btn-counselor-reply" class="btn btn-primary">
+                    <i data-lucide="send-horizontal" aria-hidden="true"></i>
+                    <span>Gửi phản hồi</span>
+                  </button>
+                </form>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- TAB B: QUẢN LÝ TÀI KHOẢN TƯ VẤN VIÊN (CHỈ DÀNH CHO SUPER_ADMIN) -->
+        <div id="panel-admin-users" role="tabpanel" aria-labelledby="tab-admin-users" hidden>
+          <section class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155]">
+            <div class="section-header-inline">
+              <div>
+                <h2><i data-lucide="user-cog" aria-hidden="true"></i> Quản lý Tài khoản Tư vấn viên (RBAC)</h2>
+                <p class="field-hint">Tổ trưởng Tổ tư vấn tạo tài khoản, phân quyền, đặt lại mật khẩu hoặc khóa/mở khóa quyền truy cập của giáo viên.</p>
+              </div>
+              <button type="button" id="btn-open-create-user" class="btn btn-primary btn-sm">
+                <i data-lucide="user-plus" aria-hidden="true"></i>
+                <span>Thêm Tư vấn viên</span>
+              </button>
+            </div>
+
+            <div id="users-table-wrap" class="users-responsive-list"></div>
+          </section>
+        </div>
+
+        <section id="print-report-summary" class="print-only-report" aria-label="Bảng tổng hợp in báo cáo"></section>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>
+        <strong>SafeSchool AI (Lá chắn Số Học đường)</strong> — Team Victer - DNT (Nguyễn Tiến Đức) · Trường THPT Tôn Đức Thắng, xã Tà Lài, Thành phố Đồng Nai.
+      </p>
+    </div>
+  </footer>
+
+  <!-- Modal Phóng to ảnh -->
+  <dialog id="image-lightbox-dialog" class="modal-dialog modal-lightbox" closedby="any" aria-labelledby="lightbox-title">
+    <div class="dialog-header">
+      <h2 id="lightbox-title"><i data-lucide="image" aria-hidden="true"></i> Ảnh bằng chứng đính kèm</h2>
+      <button type="button" class="dialog-close-btn" command="close" commandfor="image-lightbox-dialog" aria-label="Đóng ảnh phóng to">
+        <i data-lucide="x" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="lightbox-body">
+      <img id="lightbox-img" src="" alt="Bằng chứng ảnh chụp màn hình phóng to">
+    </div>
+  </dialog>
+
+  <!-- Modal Tạo / Sửa tài khoản Tư vấn viên (SUPER_ADMIN) -->
+  <dialog id="user-form-dialog" class="modal-dialog modal-sm" closedby="any" aria-labelledby="user-dialog-title">
+    <div class="dialog-header">
+      <h2 id="user-dialog-title"><i data-lucide="user-plus" aria-hidden="true"></i> Thêm tài khoản Tư vấn viên</h2>
+      <button type="button" class="dialog-close-btn" command="close" commandfor="user-form-dialog" aria-label="Đóng hộp thoại">
+        <i data-lucide="x" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <form id="user-form" novalidate>
+        <input type="hidden" id="uf-user-id" value="">
+        <div class="form-group">
+          <label for="uf-username">Tên đăng nhập</label>
+          <input type="text" id="uf-username" required minlength="3" maxlength="40" placeholder="vd: co_lan_tuvan">
+        </div>
+        <div class="form-group">
+          <label for="uf-fullname">Họ tên / Chức danh hiển thị</label>
+          <input type="text" id="uf-fullname" required minlength="2" maxlength="100" placeholder="vd: Cô Nguyễn Lan - Tổ Tư vấn">
+        </div>
+        <div class="form-group" id="uf-password-group">
+          <label for="uf-password">Mật khẩu khởi tạo</label>
+          <input type="password" id="uf-password" minlength="6" maxlength="128" placeholder="Tối thiểu 6 ký tự">
+        </div>
+        <div class="form-group">
+          <label for="uf-role">Vai trò RBAC</label>
+          <select id="uf-role">
+            <option value="COUNSELOR">COUNSELOR — Giáo viên Tổ tư vấn / Cán bộ Đoàn</option>
+            <option value="SUPER_ADMIN">SUPER_ADMIN — Tổ trưởng Tổ tư vấn</option>
+          </select>
+        </div>
+        <div id="uf-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
+        <div class="dialog-footer-actions">
+          <button type="button" class="btn btn-secondary" command="close" commandfor="user-form-dialog">Hủy</button>
+          <button type="submit" id="btn-uf-submit" class="btn btn-primary">Lưu tài khoản</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Modal Đặt lại mật khẩu -->
+  <dialog id="reset-pw-dialog" class="modal-dialog modal-sm" closedby="any" aria-labelledby="reset-pw-title">
+    <div class="dialog-header">
+      <h2 id="reset-pw-title"><i data-lucide="key-round" aria-hidden="true"></i> Cấp lại mật khẩu</h2>
+      <button type="button" class="dialog-close-btn" command="close" commandfor="reset-pw-dialog" aria-label="Đóng">
+        <i data-lucide="x" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <p class="dialog-desc">Đặt mật khẩu mới cho tài khoản <strong id="rp-username-label"></strong>:</p>
+      <form id="reset-pw-form" novalidate>
+        <input type="hidden" id="rp-user-id" value="">
+        <div class="form-group">
+          <label for="rp-new-password">Mật khẩu mới</label>
+          <input type="password" id="rp-new-password" required minlength="6" maxlength="128" placeholder="Tối thiểu 6 ký tự">
+        </div>
+        <div id="rp-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
+        <div class="dialog-footer-actions">
+          <button type="button" class="btn btn-secondary" command="close" commandfor="reset-pw-dialog">Hủy</button>
+          <button type="submit" id="btn-rp-submit" class="btn btn-primary">Cập nhật mật khẩu</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <script src="/vendor/chart.umd.min.js" defer></script>
+  <script src="/vendor/lucide.min.js" defer></script>
+  <script src="/common.js" defer></script>
+  <script src="/admin.js" defer></script>
+</body>
+</html>
