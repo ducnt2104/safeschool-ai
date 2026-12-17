@@ -15,6 +15,8 @@
     activeTrackerCode: null,
     lastTrackerMessagesSig: '',
     trackerRequestSeq: 0,
+    trackerPendingExplicit: 0,
+    trackerSendingMessage: false,
     chatPreviousInteractionId: null,
     chatHistory: [],
     analyzeAbortController: null,
@@ -448,7 +450,11 @@
     }
     const filtered = list.filter((item) => item.code !== tokenId);
     filtered.unshift({ code: tokenId, riskLevel, createdAt: new Date().toISOString() });
-    localStorage.setItem(STORAGE_MY_TICKETS, JSON.stringify(filtered.slice(0, 12)));
+    try {
+      localStorage.setItem(STORAGE_MY_TICKETS, JSON.stringify(filtered.slice(0, 12)));
+    } catch {
+      // Ignore storage blocks
+    }
   }
 
   function renderLocalTicketHistory() {
@@ -828,7 +834,11 @@
   }
 
   // ==================== TRACKER & 2-WAY ANONYMOUS CHAT ====================
-  async function loadTrackerTicket(rawCode, { silent = false } = {}) {
+  async function loadTrackerTicket(rawCode, { silent = false, keepActiveOnError = false } = {}) {
+    if (silent && (state.trackerPendingExplicit > 0 || state.trackerSendingMessage)) {
+      return false;
+    }
+
     const code = String(rawCode || '').trim().toUpperCase();
     const errorEl = document.getElementById('lookup-error');
     const emptyEl = document.getElementById('tracker-empty-state');
@@ -838,21 +848,25 @@
       C.setInlineAlert(errorEl, '');
     }
     if (!/^SH-[A-Z0-9]{6,10}$/.test(code)) {
-      if (silent) return;
+      if (silent) return false;
+      state.trackerRequestSeq += 1;
       state.activeTrackerCode = null;
       state.lastTrackerMessagesSig = '';
       C.setInlineAlert(errorEl, 'Vui lòng nhập đúng định dạng Token ID (ví dụ: SH-8F3K2P9A).');
       emptyEl.hidden = false;
       detailEl.hidden = true;
-      return;
+      return false;
     }
 
-    const reqSeq = silent ? state.trackerRequestSeq : (state.trackerRequestSeq += 1);
+    const reqSeq = ++state.trackerRequestSeq;
+    if (!silent) {
+      state.trackerPendingExplicit += 1;
+    }
 
     try {
       const data = await C.apiFetch(`/api/reports/${encodeURIComponent(code)}`);
-      if (reqSeq !== state.trackerRequestSeq) return;
-      if (silent && state.activeTrackerCode !== code) return;
+      if (reqSeq !== state.trackerRequestSeq) return false;
+      if (silent && state.activeTrackerCode !== code) return false;
 
       const report = data.report || data.ticket;
       const messages = data.messages || [];
@@ -877,7 +891,10 @@
       } · Gửi lúc ${C.formatDateTime(report.createdAt)}`;
 
       document.getElementById('tracker-reported-text').textContent =
-        report.textContent || '(Học sinh chỉ đính kèm ảnh chụp màn hình)';
+        report.textContent ||
+        (report.evidenceImage
+          ? '(Học sinh chỉ đính kèm ảnh chụp màn hình)'
+          : report.studentNote || '(Học sinh chỉ gửi lời nhắn ẩn danh bên dưới)');
       document.getElementById('tracker-first-aid').textContent = report.psychologicalFirstAid;
 
       const ocrWrap = document.getElementById('tracker-ocr-wrap');
@@ -901,6 +918,9 @@
         evWrap.hidden = true;
       }
 
+      emptyEl.hidden = true;
+      detailEl.hidden = false;
+
       const msgListEl = document.getElementById('student-messages-list');
       const nextMsgSig = C.buildMessagesSignature(report.tokenId, messages);
       if (nextMsgSig !== state.lastTrackerMessagesSig) {
@@ -908,16 +928,24 @@
         C.renderMessagesThread(msgListEl, messages, 'STUDENT');
       }
 
-      emptyEl.hidden = true;
-      detailEl.hidden = false;
+      return true;
     } catch (err) {
-      if (reqSeq !== state.trackerRequestSeq) return;
-      if (silent) return;
+      if (reqSeq !== state.trackerRequestSeq) return false;
+      if (silent) return false;
+      if (keepActiveOnError && err.status !== 400 && err.status !== 404) {
+        C.showToast(err.message, 'error');
+        return false;
+      }
       state.activeTrackerCode = null;
       state.lastTrackerMessagesSig = '';
       C.setInlineAlert(errorEl, err.message);
       emptyEl.hidden = false;
       detailEl.hidden = true;
+      return false;
+    } finally {
+      if (!silent) {
+        state.trackerPendingExplicit = Math.max(0, state.trackerPendingExplicit - 1);
+      }
     }
   }
 
@@ -945,10 +973,12 @@
       loadTrackerTicket(lookupInput.value);
     });
 
-    document.getElementById('btn-refresh-tracker').addEventListener('click', () => {
+    document.getElementById('btn-refresh-tracker').addEventListener('click', async () => {
       if (state.activeTrackerCode) {
-        loadTrackerTicket(state.activeTrackerCode);
-        C.showToast('Đã cập nhật trạng thái và tin nhắn mới nhất.', 'default');
+        const ok = await loadTrackerTicket(state.activeTrackerCode, { keepActiveOnError: true });
+        if (ok) {
+          C.showToast('Đã cập nhật trạng thái và tin nhắn mới nhất.', 'default');
+        }
       }
     });
 
@@ -957,7 +987,11 @@
     });
 
     document.getElementById('btn-clear-local-history').addEventListener('click', () => {
-      localStorage.removeItem(STORAGE_MY_TICKETS);
+      try {
+        localStorage.removeItem(STORAGE_MY_TICKETS);
+      } catch {
+        // Ignore storage blocks
+      }
       renderLocalTicketHistory();
       C.showToast('Đã xóa danh sách mã lưu trên trình duyệt này.', 'default');
     });
@@ -970,6 +1004,7 @@
 
       const askAi = Boolean(askAiCheck?.checked);
       replyBtn.disabled = true;
+      state.trackerSendingMessage = true;
 
       // Optimistic 0s student + instant AI feedback preview
       const listEl = document.getElementById('student-messages-list');
@@ -1000,6 +1035,7 @@
         if (tempAiBubble) tempAiBubble.remove();
         C.showToast(err.message, 'error');
       } finally {
+        state.trackerSendingMessage = false;
         replyBtn.disabled = false;
         replyInput.focus();
       }

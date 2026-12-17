@@ -2188,6 +2188,12 @@ dialog::backdrop {
   border-color: #fda4af;
 }
 
+html.dark .toast-item[popover]:not(.is-success):not(.is-error) {
+  background: #1e293b;
+  border-color: #475569;
+  color: #f1f5f9;
+}
+
 .toast-close-btn {
   min-width: 32px;
   min-height: 32px;

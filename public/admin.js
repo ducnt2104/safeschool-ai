@@ -12,6 +12,8 @@
     selectedTokenId: null,
     lastDetailMessagesSig: '',
     detailRequestSeq: 0,
+    explicitDetailSeq: 0,
+    dashboardRequestSeq: 0,
     lastAnalytics: null,
     lastAnalyticsSig: '',
     lastReports: [],
@@ -211,9 +213,10 @@
   }
 
   // ==================== TRIAGE QUEUE & REPORT DETAIL ====================
-  function renderTriageQueue(reports) {
+  function renderTriageQueue(reports, { preserveScroll = false } = {}) {
     const emptyEl = document.getElementById('triage-empty-state');
     const listEl = document.getElementById('triage-queue-list');
+    const prevScrollTop = preserveScroll ? listEl.scrollTop : 0;
     listEl.textContent = '';
 
     if (!reports || reports.length === 0) {
@@ -275,14 +278,21 @@
       btn.append(top, cat, preview, foot);
 
       btn.addEventListener('click', () => {
-        loadReportDetail(item.tokenId, true);
+        loadReportDetail(item.tokenId, true, { explicit: true });
       });
 
       listEl.appendChild(btn);
     }
+
+    if (preserveScroll) {
+      listEl.scrollTop = prevScrollTop;
+    }
   }
 
-  async function loadReportDetail(tokenId, scrollOnMobile = false) {
+  async function loadReportDetail(tokenId, scrollOnMobile = false, { explicit = false } = {}) {
+    if (explicit) {
+      state.explicitDetailSeq += 1;
+    }
     const reqSeq = ++state.detailRequestSeq;
     try {
       const data = await C.apiFetch(`/api/counselor/reports/${encodeURIComponent(tokenId)}`);
@@ -325,7 +335,10 @@
       state.lastLoadedReportStatus = report.status;
 
       document.getElementById('cd-reported-text').textContent =
-        report.textContent || '(Học sinh chỉ gửi ảnh chụp màn hình)';
+        report.textContent ||
+        (report.evidenceImage
+          ? '(Học sinh chỉ gửi ảnh chụp màn hình)'
+          : report.studentNote || '(Học sinh chỉ gửi lời nhắn ẩn danh bên dưới)');
 
       const ocrWrap = document.getElementById('cd-ocr-wrap');
       const ocrPre = document.getElementById('cd-ocr-text');
@@ -355,15 +368,15 @@
         report.legalPsychImpact || 'Theo dõi theo quy tắc ứng xử học đường & Luật An ninh mạng.';
       document.getElementById('cd-first-aid').textContent = report.psychologicalFirstAid;
 
+      document.getElementById('counselor-detail-empty').hidden = true;
+      document.getElementById('counselor-detail-content').hidden = false;
+
       const msgListEl = document.getElementById('counselor-messages-list');
       const nextMsgSig = C.buildMessagesSignature(report.tokenId, messages);
       if (nextMsgSig !== state.lastDetailMessagesSig) {
         state.lastDetailMessagesSig = nextMsgSig;
         C.renderMessagesThread(msgListEl, messages, 'COUNSELOR');
       }
-
-      document.getElementById('counselor-detail-empty').hidden = true;
-      document.getElementById('counselor-detail-content').hidden = false;
 
       if (scrollOnMobile && window.innerWidth < 960) {
         document.getElementById('counselor-detail-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -372,14 +385,16 @@
       if (err.status === 401 || err.status === 403) {
         handleLogout(false);
         C.showToast(err.message, 'error');
-      } else {
+      } else if (reqSeq === state.detailRequestSeq) {
         C.showToast(err.message, 'error');
       }
     }
   }
 
-  async function refreshDashboard() {
-    if (!state.user) return;
+  async function refreshDashboard({ preserveQueueScroll = false } = {}) {
+    if (!state.user) return false;
+    const dashSeq = ++state.dashboardRequestSeq;
+    const expSeqAtStart = state.explicitDetailSeq;
     try {
       const params = new URLSearchParams();
       if (state.filterStatus) params.set('status', state.filterStatus);
@@ -387,6 +402,7 @@
       const qs = params.toString() ? `?${params.toString()}` : '';
 
       const data = await C.apiFetch(`/api/counselor/dashboard${qs}`);
+      if (dashSeq !== state.dashboardRequestSeq || !state.user) return false;
       const analytics = data.analytics;
       const reports = data.reports || data.tickets || [];
 
@@ -408,9 +424,9 @@
 
       updateUrgentBanner(analytics.urgentActiveCount, reports);
       renderCharts(analytics);
-      renderTriageQueue(getFilteredReports());
+      renderTriageQueue(getFilteredReports(), { preserveScroll: preserveQueueScroll });
 
-      if (state.selectedTokenId) {
+      if (state.selectedTokenId && expSeqAtStart === state.explicitDetailSeq) {
         const stillExists = reports.some((r) => r.tokenId === state.selectedTokenId);
         if (stillExists) {
           await loadReportDetail(state.selectedTokenId, false);
@@ -422,13 +438,15 @@
           document.getElementById('counselor-detail-content').hidden = true;
         }
       }
+      return true;
     } catch (err) {
       if (err.status === 401 || err.status === 403) {
         handleLogout(false);
         C.showToast(err.message, 'error');
-      } else {
+      } else if (dashSeq === state.dashboardRequestSeq) {
         C.showToast(err.message, 'error');
       }
+      return false;
     }
   }
 
@@ -455,11 +473,11 @@
       playUrgentAlertSound();
       C.showToast(`BÁO ĐỘNG ĐỎ (Mức 3): Hồ sơ mới ${payload.tokenId || ''} cần xử lý ngay!`, 'error');
       C.announceSR(`Báo động đỏ mức 3: hồ sơ mới ${payload.tokenId || ''}`);
-      refreshDashboard();
+      refreshDashboard({ preserveQueueScroll: true });
     });
 
     const onChangeEvent = () => {
-      refreshDashboard();
+      refreshDashboard({ preserveQueueScroll: true });
     };
     es.addEventListener('new_report', onChangeEvent);
     es.addEventListener('student_message', onChangeEvent);
@@ -476,7 +494,7 @@
 
     if (!state.pollTimerId) {
       state.pollTimerId = window.setInterval(() => {
-        if (state.user) refreshDashboard();
+        if (state.user) refreshDashboard({ preserveQueueScroll: true });
       }, 20000);
     }
   }
@@ -905,9 +923,11 @@
     document.getElementById('tab-admin-users').addEventListener('click', () => switchAdminTab('users'));
 
     document.getElementById('btn-admin-logout').addEventListener('click', () => handleLogout(true));
-    document.getElementById('btn-refresh-dashboard').addEventListener('click', () => {
-      refreshDashboard();
-      C.showToast('Đã đồng bộ dữ liệu MongoDB mới nhất.', 'default');
+    document.getElementById('btn-refresh-dashboard').addEventListener('click', async () => {
+      const ok = await refreshDashboard({ preserveQueueScroll: true });
+      if (ok) {
+        C.showToast('Đã đồng bộ dữ liệu MongoDB mới nhất.', 'default');
+      }
     });
     document.getElementById('btn-export-csv').addEventListener('click', exportCsv);
     document.getElementById('btn-print-report').addEventListener('click', printReport);
@@ -933,7 +953,7 @@
       await refreshDashboard();
       const firstUrgent = state.lastReports.find((r) => Number(r.riskLevel) === 3 && r.status !== 'resolved') || state.lastReports[0];
       if (firstUrgent) {
-        await loadReportDetail(firstUrgent.tokenId, true);
+        await loadReportDetail(firstUrgent.tokenId, true, { explicit: true });
       }
     });
 
@@ -983,7 +1003,7 @@
         });
         state.lastLoadedReportStatus = statusSelect.value;
         C.showToast('Đã cập nhật trạng thái xử lý hồ sơ.', 'success');
-        await refreshDashboard();
+        await refreshDashboard({ preserveQueueScroll: true });
       } catch (err) {
         statusSelect.value = previousStatus;
         C.showToast(err.message, 'error');
@@ -1009,7 +1029,7 @@
           body: JSON.stringify({ content }),
         });
         replyInput.value = '';
-        await refreshDashboard();
+        await refreshDashboard({ preserveQueueScroll: true });
         C.showToast('Đã gửi phản hồi ẩn danh tới học sinh.', 'success');
       } catch (err) {
         C.showToast(err.message, 'error');

@@ -16,6 +16,7 @@ const { createOcrService } = require('./src/services/ocr');
 const {
   computeSha256,
   computeImageDHash,
+  hammingDistanceHex,
   normalizeText,
   computeContentHash,
   tokenizeText,
@@ -552,10 +553,12 @@ function createApp(options = {}) {
       };
     }
 
-    const simMatchedReport =
-      dupImg &&
-      !normalizeText(ocrText) &&
-      (dupImg.reason === 'IMAGE_EXACT'
+    let simMatchedReport = null;
+    let simMatchedReason = null;
+    let simMatchedSimilarity = 0;
+
+    if (parsedImage && !normalizeText(ocrText)) {
+      const exactEmptyOcrMatch = imageHash
         ? recentReports.find(
             (r) =>
               r.imageHash &&
@@ -564,13 +567,35 @@ function createApp(options = {}) {
               normalizeText(r.textContent || '') === incomingCleanTextNorm &&
               normalizeText(r.studentNote || '') === incomingNoteNorm
           )
-        : dupImg.reason === 'IMAGE_SIMILAR' &&
-            Number(dupImg.distance) <= 3 &&
-            !normalizeText(dupImg.matchedReport.ocrText || '') &&
-            normalizeText(dupImg.matchedReport.textContent || '') === incomingCleanTextNorm &&
-            normalizeText(dupImg.matchedReport.studentNote || '') === incomingNoteNorm
-          ? dupImg.matchedReport
-          : null);
+        : null;
+
+      if (exactEmptyOcrMatch) {
+        simMatchedReport = exactEmptyOcrMatch;
+        simMatchedReason = 'IMAGE_EXACT';
+        simMatchedSimilarity = 1;
+      } else if (imagePerceptualHash) {
+        let bestDist = Infinity;
+        for (const r of recentReports) {
+          if (!r.imagePerceptualHash) continue;
+          if (
+            normalizeText(r.ocrText || '') ||
+            normalizeText(r.textContent || '') !== incomingCleanTextNorm ||
+            normalizeText(r.studentNote || '') !== incomingNoteNorm
+          ) {
+            continue;
+          }
+          const dist = hammingDistanceHex(imagePerceptualHash, r.imagePerceptualHash);
+          if (dist <= 3 && dist < bestDist) {
+            bestDist = dist;
+            simMatchedReport = r;
+          }
+        }
+        if (simMatchedReport) {
+          simMatchedReason = 'IMAGE_SIMILAR';
+          simMatchedSimilarity = Number(((64 - bestDist) / 64).toFixed(3));
+        }
+      }
+    }
 
     if (simMatchedReport) {
       if (typeof onStage === 'function') {
@@ -590,8 +615,8 @@ function createApp(options = {}) {
         contentTokens,
         isDuplicate: true,
         duplicateOfTokenId: simMatchedReport.tokenId,
-        duplicateReason: dupImg.reason,
-        similarityScore: dupImg.similarity,
+        duplicateReason: simMatchedReason,
+        similarityScore: simMatchedSimilarity,
         cached: true,
         usedFallback: false,
         modelUsed: 'dedup-cache',

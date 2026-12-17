@@ -1137,4 +1137,51 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   assert.equal(imgR3.data.deduplication.reason, 'IMAGE_EXACT');
   assert.equal(imgR3.data.deduplication.duplicateOfTokenId, imgR1.data.report.tokenId);
   assert.equal(ctx.capturedCalls.analyze.length, 5);
+
+  // 5. IMAGE_SIMILAR (ocrText rỗng) với báo cáo khác student_note chen giữa vẫn tìm đúng báo cáo gốc khớp student_note
+  const simBaseSvg = Buffer.from(
+    '<svg width="400" height="200" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#ffffff"/><rect x="30" y="30" width="240" height="50" fill="#0f766e"/><rect x="90" y="110" width="250" height="50" fill="#334155"/></svg>'
+  );
+  const simPngA = await sharp(simBaseSvg).png().toBuffer();
+  const simJpgB = await sharp(simBaseSvg).resize(320, 160).jpeg({ quality: 80 }).toBuffer();
+  const simJpgC = await sharp(simBaseSvg).jpeg({ quality: 85 }).toBuffer();
+  assert.ok(hammingDistanceHex(await computeImageDHash(simPngA), await computeImageDHash(simJpgB)) <= 3);
+  assert.ok(hammingDistanceHex(await computeImageDHash(simPngA), await computeImageDHash(simJpgC)) <= 3);
+
+  const simR1 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      imageDataUrl: `data:image/png;base64,${simPngA.toString('base64')}`,
+      student_note: 'Tự tử',
+    },
+  });
+  assert.equal(simR1.status, 201);
+  assert.equal(simR1.data.report.riskLevel, 3);
+  assert.equal(ctx.capturedCalls.analyze.length, 6);
+
+  const simR2 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      imageDataUrl: `data:image/jpeg;base64,${simJpgB.toString('base64')}`,
+      student_note: '',
+    },
+  });
+  assert.equal(simR2.status, 201);
+  assert.equal(simR2.data.deduplication.isDuplicate, false);
+  assert.equal(simR2.data.report.riskLevel, 1);
+  assert.equal(ctx.capturedCalls.analyze.length, 7);
+
+  const simR3 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      imageDataUrl: `data:image/jpeg;base64,${simJpgC.toString('base64')}`,
+      student_note: 'Tự tử',
+    },
+  });
+  assert.equal(simR3.status, 201);
+  assert.equal(simR3.data.deduplication.isDuplicate, true);
+  assert.equal(simR3.data.deduplication.reason, 'IMAGE_SIMILAR');
+  assert.equal(simR3.data.deduplication.duplicateOfTokenId, simR1.data.report.tokenId);
+  assert.equal(simR3.data.report.riskLevel, 3);
+  assert.equal(ctx.capturedCalls.analyze.length, 7);
 });
