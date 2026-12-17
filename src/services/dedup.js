@@ -164,7 +164,13 @@ function findDuplicateImage({ imageHash, imagePerceptualHash, recentReports }) {
 /**
  * Kiểm tra trùng lặp nội dung văn bản (SHA-256 chuẩn hóa + Jaccard / Cosine Similarity).
  */
-function findDuplicateContent({ combinedText, contentHash, contentTokens, recentReports }) {
+function findDuplicateContent({
+  combinedText,
+  contentHash,
+  contentTokens,
+  studentNote,
+  recentReports,
+}) {
   if (!Array.isArray(recentReports) || recentReports.length === 0) {
     return null;
   }
@@ -178,7 +184,16 @@ function findDuplicateContent({ combinedText, contentHash, contentTokens, recent
       ? contentTokens
       : tokenizeText(normalized);
 
+  const hasStudentNoteConstraint = studentNote !== undefined;
+  const targetNoteNorm = hasStudentNoteConstraint ? normalizeText(studentNote) : '';
+
   for (const report of recentReports) {
+    if (
+      hasStudentNoteConstraint &&
+      normalizeText(report.studentNote || '') !== targetNoteNorm
+    ) {
+      continue;
+    }
     if (report.contentHash && report.contentHash === targetHash) {
       return {
         reason: 'TEXT_EXACT',
@@ -194,13 +209,20 @@ function findDuplicateContent({ combinedText, contentHash, contentTokens, recent
   let bestScore = 0;
 
   for (const report of recentReports) {
+    if (
+      hasStudentNoteConstraint &&
+      normalizeText(report.studentNote || '') !== targetNoteNorm
+    ) {
+      continue;
+    }
     const candidateTokens =
       Array.isArray(report.contentTokens) && report.contentTokens.length > 0
         ? report.contentTokens
         : tokenizeText(
-            [report.textContent, report.ocrText].filter(Boolean).join(' ') ||
-              report.studentNote ||
-              ''
+            [report.textContent, report.studentNote, report.ocrText]
+              .filter(Boolean)
+              .join('\n')
+              .trim()
           );
     if (candidateTokens.length === 0) continue;
 

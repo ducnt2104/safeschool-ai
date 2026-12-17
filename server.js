@@ -419,6 +419,9 @@ function createApp(options = {}) {
     const recentReports = await db.findRecentForDeduplication(200);
 
     let dupImg = null;
+    const incomingCleanTextNorm = normalizeText(cleanText);
+    const incomingNoteNorm = normalizeText(cleanNote);
+
     if (parsedImage) {
       imageHash = computeSha256(parsedImage.buffer);
       try {
@@ -433,28 +436,30 @@ function createApp(options = {}) {
         recentReports,
       });
 
-      const matchedTextNorm = dupImg
-        ? normalizeText(
-            [dupImg.matchedReport.textContent, dupImg.matchedReport.studentNote]
-              .filter(Boolean)
-              .join('\n')
-          )
-        : '';
-      const incomingTextNorm = normalizeText(aiInputText);
-
       // Chỉ bỏ qua Local OCR khi trùng khớp tuyệt đối SHA-256 (IMAGE_EXACT).
       // Với IMAGE_SIMILAR (dHash), vẫn chạy Local OCR (0 Token Cloud) để tránh nhầm ảnh chat khác chữ cùng giao diện.
-      if (dupImg && dupImg.reason === 'IMAGE_EXACT') {
-        const cachedOcr = dupImg.matchedReport.ocrText || '';
-        const hasReusableOcr = Boolean(cachedOcr) || !ocrService?.enabled;
-        if (hasReusableOcr) {
-          ocrText = cachedOcr;
+      const exactImageReports = imageHash
+        ? recentReports.filter((r) => r.imageHash && r.imageHash === imageHash)
+        : [];
+
+      if (exactImageReports.length > 0) {
+        const reusableOcrReport = exactImageReports.find(
+          (r) => Boolean(r.ocrText) || !ocrService?.enabled
+        );
+        if (reusableOcrReport) {
+          ocrText = reusableOcrReport.ocrText || '';
           ocrMeta.fromCache = true;
-          if (!incomingTextNorm || incomingTextNorm === matchedTextNorm) {
+          const exactFullMatch = exactImageReports.find(
+            (r) =>
+              (Boolean(r.ocrText) || !ocrService?.enabled) &&
+              normalizeText(r.textContent || '') === incomingCleanTextNorm &&
+              normalizeText(r.studentNote || '') === incomingNoteNorm
+          );
+          if (exactFullMatch) {
             isDuplicate = true;
-            duplicateOfTokenId = dupImg.matchedReport.tokenId;
-            duplicateReason = dupImg.reason;
-            similarityScore = dupImg.similarity;
+            duplicateOfTokenId = exactFullMatch.tokenId;
+            duplicateReason = 'IMAGE_EXACT';
+            similarityScore = 1;
 
             if (typeof onStage === 'function') {
               onStage(
@@ -464,9 +469,9 @@ function createApp(options = {}) {
               );
             }
 
-            const coreText = [cleanText || cleanNote, ocrText].filter(Boolean).join('\n').trim();
+            const coreText = [cleanText, cleanNote, ocrText].filter(Boolean).join('\n').trim();
             return {
-              analysis: buildAnalysisFromReport(dupImg.matchedReport),
+              analysis: buildAnalysisFromReport(exactFullMatch),
               ocrText,
               ocrMeta,
               imageHash,
@@ -504,7 +509,7 @@ function createApp(options = {}) {
       }
     }
 
-    const combinedText = [cleanText || cleanNote, ocrText].filter(Boolean).join('\n').trim();
+    const combinedText = [cleanText, cleanNote, ocrText].filter(Boolean).join('\n').trim();
     const contentHash = computeContentHash(combinedText);
     const contentTokens = tokenizeText(combinedText);
 
@@ -512,14 +517,14 @@ function createApp(options = {}) {
       combinedText,
       contentHash,
       contentTokens,
+      studentNote: cleanNote,
       recentReports,
     });
 
-    const incomingNoteNorm = normalizeText(cleanNote);
     const matchedNoteNorm = dupText ? normalizeText(dupText.matchedReport.studentNote || '') : '';
-    const hasNewUnanalyzedNote = Boolean(incomingNoteNorm) && incomingNoteNorm !== matchedNoteNorm;
+    const hasDifferentNote = incomingNoteNorm !== matchedNoteNorm;
 
-    if (dupText && !hasNewUnanalyzedNote) {
+    if (dupText && !hasDifferentNote) {
       isDuplicate = true;
       duplicateOfTokenId = dupText.matchedReport.tokenId;
       duplicateReason = dupText.reason;
@@ -547,19 +552,27 @@ function createApp(options = {}) {
       };
     }
 
-    if (
+    const simMatchedReport =
       dupImg &&
-      dupImg.reason === 'IMAGE_SIMILAR' &&
-      Number(dupImg.distance) <= 3 &&
       !normalizeText(ocrText) &&
-      !normalizeText(dupImg.matchedReport.ocrText || '') &&
-      normalizeText(aiInputText) ===
-        normalizeText(
-          [dupImg.matchedReport.textContent, dupImg.matchedReport.studentNote]
-            .filter(Boolean)
-            .join('\n')
-        )
-    ) {
+      (dupImg.reason === 'IMAGE_EXACT'
+        ? recentReports.find(
+            (r) =>
+              r.imageHash &&
+              r.imageHash === imageHash &&
+              !normalizeText(r.ocrText || '') &&
+              normalizeText(r.textContent || '') === incomingCleanTextNorm &&
+              normalizeText(r.studentNote || '') === incomingNoteNorm
+          )
+        : dupImg.reason === 'IMAGE_SIMILAR' &&
+            Number(dupImg.distance) <= 3 &&
+            !normalizeText(dupImg.matchedReport.ocrText || '') &&
+            normalizeText(dupImg.matchedReport.textContent || '') === incomingCleanTextNorm &&
+            normalizeText(dupImg.matchedReport.studentNote || '') === incomingNoteNorm
+          ? dupImg.matchedReport
+          : null);
+
+    if (simMatchedReport) {
       if (typeof onStage === 'function') {
         onStage(
           'dedup_hit',
@@ -568,7 +581,7 @@ function createApp(options = {}) {
         );
       }
       return {
-        analysis: buildAnalysisFromReport(dupImg.matchedReport),
+        analysis: buildAnalysisFromReport(simMatchedReport),
         ocrText,
         ocrMeta,
         imageHash,
@@ -576,7 +589,7 @@ function createApp(options = {}) {
         contentHash,
         contentTokens,
         isDuplicate: true,
-        duplicateOfTokenId: dupImg.matchedReport.tokenId,
+        duplicateOfTokenId: simMatchedReport.tokenId,
         duplicateReason: dupImg.reason,
         similarityScore: dupImg.similarity,
         cached: true,
@@ -1236,7 +1249,7 @@ function createApp(options = {}) {
           imagePerceptualHash = null;
         }
       }
-      const combined = [reported_text.trim() || student_note.trim(), ocr_text.trim()]
+      const combined = [reported_text.trim(), student_note.trim(), ocr_text.trim()]
         .filter(Boolean)
         .join('\n')
         .trim();

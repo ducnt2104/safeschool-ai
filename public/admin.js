@@ -10,6 +10,8 @@
     filterRisk: '',
     searchQuery: '',
     selectedTokenId: null,
+    lastDetailMessagesSig: '',
+    detailRequestSeq: 0,
     lastAnalytics: null,
     lastAnalyticsSig: '',
     lastReports: [],
@@ -281,8 +283,10 @@
   }
 
   async function loadReportDetail(tokenId, scrollOnMobile = false) {
+    const reqSeq = ++state.detailRequestSeq;
     try {
       const data = await C.apiFetch(`/api/counselor/reports/${encodeURIComponent(tokenId)}`);
+      if (reqSeq !== state.detailRequestSeq) return;
       const report = data.report || data.ticket;
       const messages = data.messages || [];
       state.selectedTokenId = report.tokenId;
@@ -351,7 +355,12 @@
         report.legalPsychImpact || 'Theo dõi theo quy tắc ứng xử học đường & Luật An ninh mạng.';
       document.getElementById('cd-first-aid').textContent = report.psychologicalFirstAid;
 
-      C.renderMessagesThread(document.getElementById('counselor-messages-list'), messages, 'COUNSELOR');
+      const msgListEl = document.getElementById('counselor-messages-list');
+      const nextMsgSig = C.buildMessagesSignature(report.tokenId, messages);
+      if (nextMsgSig !== state.lastDetailMessagesSig) {
+        state.lastDetailMessagesSig = nextMsgSig;
+        C.renderMessagesThread(msgListEl, messages, 'COUNSELOR');
+      }
 
       document.getElementById('counselor-detail-empty').hidden = true;
       document.getElementById('counselor-detail-content').hidden = false;
@@ -407,6 +416,8 @@
           await loadReportDetail(state.selectedTokenId, false);
         } else {
           state.selectedTokenId = null;
+          state.lastDetailMessagesSig = '';
+          state.lastLoadedReportStatus = null;
           document.getElementById('counselor-detail-empty').hidden = false;
           document.getElementById('counselor-detail-content').hidden = true;
         }
@@ -831,6 +842,8 @@
       // Clear client state even if request fails
     }
     state.selectedTokenId = null;
+    state.lastDetailMessagesSig = '';
+    state.lastLoadedReportStatus = null;
     applyAuthenticatedView(null);
     if (notify) {
       C.showToast('Đã đăng xuất an toàn khỏi Cổng Tổ Tư vấn.', 'default');

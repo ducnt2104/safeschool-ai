@@ -382,11 +382,12 @@ test('Student Portal: separated HTML portals, 3-level risk, deduplication cache 
 
   const tokenId = doneEv.data.report.tokenId;
 
-  // Gửi lại nội dung trùng lặp -> chống trùng lặp tái sử dụng kết quả, KHÔNG gọi AI lần 2!
+  // Gửi lại nội dung trùng lặp (cả text lẫn student_note sau chuẩn hóa) -> chống trùng lặp tái sử dụng kết quả, KHÔNG gọi AI lần 2!
   const dupRes = await ctx.request('/api/reports', {
     method: 'POST',
     body: {
       text: '  nhóm chat lớp 10a2 liên tục đăng ảnh chế giễu ngoại hình và kêu gọi tẩy chay mình!  ',
+      student_note: '  em đang rất buồn và lo lắng  ',
     },
   });
   assert.equal(dupRes.status, 201);
@@ -944,4 +945,196 @@ test('Regression: transparent PNG OCR does not invert to dark mode, cross-key ch
   assert.equal(httpsLogin.status, 200);
   const httpsCookie = httpsLogin.headers.get('set-cookie') || '';
   assert.match(httpsCookie, /;\s*Secure/i);
+});
+
+test('Regression: 2-way deduplication with student_note (non-empty <-> empty, intervening reports, /api/tickets, IMAGE_EXACT & dedup.js fallback)', async (t) => {
+  // 1. Unit check: findDuplicateContent fallback (no stored contentTokens) includes studentNote alongside textContent & ocrText
+  const fallbackRecent = [
+    {
+      tokenId: 'SH-FB000001',
+      textContent: 'Nhóm chat lớp bình luận trêu chọc mình hơi quá trớn hôm qua',
+      studentNote: 'Nhưng hôm nay bạn đó dọa đánh hội đồng và em muốn tự tử',
+      ocrText: 'Mày coi chừng đó',
+      contentHash: 'different-hash-to-force-similarity-check',
+      contentTokens: [],
+    },
+  ];
+  const fallbackNoNote = findDuplicateContent({
+    combinedText: 'Nhóm chat lớp bình luận trêu chọc mình hơi quá trớn hôm qua\nMày coi chừng đó',
+    studentNote: '',
+    recentReports: fallbackRecent,
+  });
+  assert.equal(fallbackNoNote, null);
+
+  const fallbackWithNote = findDuplicateContent({
+    combinedText:
+      'Nhóm chat lớp bình luận trêu chọc mình hơi quá trớn hôm qua\nNhưng hôm nay bạn đó dọa đánh hội đồng và em muốn tự tử\nMày coi chừng đó',
+    studentNote: 'Nhưng hôm nay bạn đó dọa đánh hội đồng và em muốn tự tử',
+    recentReports: fallbackRecent,
+  });
+  assert.equal(fallbackWithNote?.reason, 'TEXT_SIMILAR');
+
+  // 2. Integration checks with long text (would exceed Jaccard/Cosine threshold if studentNote were ignored)
+  const ocrService = createOcrService({ enabled: false });
+  const ctx = await startTestServer({
+    ocrService,
+    aiRunner: {
+      async analyze(payload) {
+        ctx.capturedCalls.analyze.push(payload);
+        const combined = `${payload.text || ''}\n${payload.ocrText || ''}`.toLowerCase();
+        if (combined.includes('tự tử') || combined.includes('dọa giết')) {
+          return makeAnalysisStub({ risk_level: 3, category: 'Nguy cơ tự hại / Khủng hoảng tâm lý' });
+        }
+        return makeAnalysisStub({ risk_level: 1, category: 'Trêu chọc / Hiểu lầm nhẹ cần theo dõi' });
+      },
+    },
+  });
+  t.after(() => ctx.close());
+
+  const longSharedText =
+    'Hôm qua trong nhóm chat của lớp có mấy bạn nói chuyện trêu đùa hơi quá trớn về bài kiểm tra toán khiến em hơi ngại với mọi người trong lớp';
+
+  // Báo cáo 1: text dài + student_note Mức 3
+  const r1 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      text: longSharedText,
+      student_note: 'Em muốn tự tử',
+    },
+  });
+  assert.equal(r1.status, 201);
+  assert.equal(r1.data.report.riskLevel, 3);
+  assert.equal(ctx.capturedCalls.analyze.length, 1);
+
+  // Báo cáo 2 (chiều ngược lại): cùng text dài nhưng student_note rỗng -> KHÔNG được trùng lặp hay thừa hưởng Mức 3!
+  const r2 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      text: longSharedText,
+      student_note: '',
+    },
+  });
+  assert.equal(r2.status, 201);
+  assert.equal(r2.data.deduplication.isDuplicate, false);
+  assert.equal(r2.data.report.riskLevel, 1);
+  assert.equal(ctx.capturedCalls.analyze.length, 2);
+
+  // Báo cáo 3: lặp lại đúng (text, student_note) của Báo cáo 1 sau khi Báo cáo 2 chen giữa -> khớp đúng Báo cáo 1
+  const r3 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      text: `  ${longSharedText}!  `,
+      student_note: 'em muốn tự tử',
+    },
+  });
+  assert.equal(r3.status, 201);
+  assert.equal(r3.data.deduplication.isDuplicate, true);
+  assert.equal(r3.data.deduplication.duplicateOfTokenId, r1.data.report.tokenId);
+  assert.equal(r3.data.report.riskLevel, 3);
+  assert.equal(ctx.capturedCalls.analyze.length, 2);
+
+  // Báo cáo 4: biến thể gần giống text của Báo cáo 2 (TEXT_SIMILAR) với student_note="" vẫn khớp đúng Báo cáo 2 bất chấp Báo cáo 3 chen giữa
+  const r4 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      text: `${longSharedText} nữa ạ`,
+      student_note: '',
+    },
+  });
+  assert.equal(r4.status, 201);
+  assert.equal(r4.data.deduplication.isDuplicate, true);
+  assert.equal(r4.data.deduplication.reason, 'TEXT_SIMILAR');
+  assert.equal(r4.data.deduplication.duplicateOfTokenId, r2.data.report.tokenId);
+  assert.equal(r4.data.report.riskLevel, 1);
+  assert.equal(ctx.capturedCalls.analyze.length, 2);
+
+  // Báo cáo 5: lặp lại đúng (text, student_note="") của Báo cáo 2 sau khi Báo cáo 3 và 4 chen giữa -> khớp TEXT_EXACT đúng Báo cáo 2
+  const r5 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      text: longSharedText,
+      student_note: '',
+    },
+  });
+  assert.equal(r5.status, 201);
+  assert.equal(r5.data.deduplication.isDuplicate, true);
+  assert.equal(r5.data.deduplication.reason, 'TEXT_EXACT');
+  assert.equal(r5.data.deduplication.duplicateOfTokenId, r2.data.report.tokenId);
+  assert.equal(r5.data.report.riskLevel, 1);
+  assert.equal(ctx.capturedCalls.analyze.length, 2);
+
+  // 3. POST /api/tickets cũng lưu contentHash/contentTokens gồm cả student_note
+  const ticketText = 'Nhóm chat lớp 12C gửi đường link bêu xấu tên bạn trong trường hôm thứ hai';
+  const ticketA = await ctx.request('/api/tickets', {
+    method: 'POST',
+    body: {
+      grade_level: '12',
+      reported_text: ticketText,
+      student_note: 'Bạn còn dọa giết em ngoài cổng trường',
+      analysis: makeAnalysisStub({ risk_level: 3, category: 'Đe dọa bạo lực / Tống tiền' }),
+    },
+  });
+  assert.equal(ticketA.status, 201);
+
+  const afterTicketEmptyNote = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      text: ticketText,
+      student_note: '',
+    },
+  });
+  assert.equal(afterTicketEmptyNote.status, 201);
+  assert.equal(afterTicketEmptyNote.data.deduplication.isDuplicate, false);
+  assert.equal(afterTicketEmptyNote.data.report.riskLevel, 1);
+  assert.equal(ctx.capturedCalls.analyze.length, 3);
+
+  const afterTicketSameNote = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      text: ticketText,
+      student_note: 'Bạn còn dọa giết em ngoài cổng trường',
+    },
+  });
+  assert.equal(afterTicketSameNote.status, 201);
+  assert.equal(afterTicketSameNote.data.deduplication.isDuplicate, true);
+  assert.equal(afterTicketSameNote.data.deduplication.duplicateOfTokenId, ticketA.data.report.tokenId);
+  assert.equal(ctx.capturedCalls.analyze.length, 3);
+
+  // 4. IMAGE_EXACT với student_note Mức 3 theo sau bởi cùng ảnh + student_note rỗng KHÔNG thừa hưởng Mức 3
+  const imgR1 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      imageDataUrl: SAMPLE_PNG_DATA_URL,
+      student_note: 'Bạn dọa giết em trong tin nhắn này',
+    },
+  });
+  assert.equal(imgR1.status, 201);
+  assert.equal(imgR1.data.report.riskLevel, 3);
+  assert.equal(ctx.capturedCalls.analyze.length, 4);
+
+  const imgR2 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      imageDataUrl: SAMPLE_PNG_DATA_URL,
+      student_note: '',
+    },
+  });
+  assert.equal(imgR2.status, 201);
+  assert.equal(imgR2.data.deduplication.isDuplicate, false);
+  assert.equal(imgR2.data.ocrMeta.fromCache, true);
+  assert.equal(imgR2.data.report.riskLevel, 1);
+  assert.equal(ctx.capturedCalls.analyze.length, 5);
+
+  const imgR3 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      imageDataUrl: SAMPLE_PNG_DATA_URL,
+      student_note: 'Bạn dọa giết em trong tin nhắn này',
+    },
+  });
+  assert.equal(imgR3.status, 201);
+  assert.equal(imgR3.data.deduplication.isDuplicate, true);
+  assert.equal(imgR3.data.deduplication.reason, 'IMAGE_EXACT');
+  assert.equal(imgR3.data.deduplication.duplicateOfTokenId, imgR1.data.report.tokenId);
+  assert.equal(ctx.capturedCalls.analyze.length, 5);
 });

@@ -357,6 +357,19 @@
     }
   }
 
+  function buildMessagesSignature(tokenId, messages) {
+    return JSON.stringify({
+      tokenId: String(tokenId || ''),
+      items: (messages || []).map((m) => [
+        m.id || '',
+        m.senderRole || '',
+        m.senderLabel || '',
+        m.content || '',
+        m.createdAt || '',
+      ]),
+    });
+  }
+
   function renderMessagesThread(container, messages, viewerRole) {
     container.textContent = '';
     if (!messages || messages.length === 0) {
@@ -549,6 +562,7 @@
     apiFetch,
     streamSseRequest,
     renderFormattedAssistantText,
+    buildMessagesSignature,
     renderMessagesThread,
     openLightbox,
     computeInstantFirstAidClient,

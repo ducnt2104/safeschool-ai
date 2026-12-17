@@ -13,6 +13,8 @@
     lastReport: null,
     lastAnalysis: null,
     activeTrackerCode: null,
+    lastTrackerMessagesSig: '',
+    trackerRequestSeq: 0,
     chatPreviousInteractionId: null,
     chatHistory: [],
     analyzeAbortController: null,
@@ -826,23 +828,36 @@
   }
 
   // ==================== TRACKER & 2-WAY ANONYMOUS CHAT ====================
-  async function loadTrackerTicket(rawCode) {
+  async function loadTrackerTicket(rawCode, { silent = false } = {}) {
     const code = String(rawCode || '').trim().toUpperCase();
     const errorEl = document.getElementById('lookup-error');
     const emptyEl = document.getElementById('tracker-empty-state');
     const detailEl = document.getElementById('tracker-detail');
 
-    C.setInlineAlert(errorEl, '');
+    if (!silent) {
+      C.setInlineAlert(errorEl, '');
+    }
     if (!/^SH-[A-Z0-9]{6,10}$/.test(code)) {
+      if (silent) return;
+      state.activeTrackerCode = null;
+      state.lastTrackerMessagesSig = '';
       C.setInlineAlert(errorEl, 'Vui lòng nhập đúng định dạng Token ID (ví dụ: SH-8F3K2P9A).');
+      emptyEl.hidden = false;
+      detailEl.hidden = true;
       return;
     }
 
+    const reqSeq = silent ? state.trackerRequestSeq : (state.trackerRequestSeq += 1);
+
     try {
       const data = await C.apiFetch(`/api/reports/${encodeURIComponent(code)}`);
+      if (reqSeq !== state.trackerRequestSeq) return;
+      if (silent && state.activeTrackerCode !== code) return;
+
       const report = data.report || data.ticket;
       const messages = data.messages || [];
       state.activeTrackerCode = report.tokenId;
+      C.setInlineAlert(errorEl, '');
 
       document.getElementById('tracker-ticket-code').textContent = report.tokenId;
 
@@ -877,18 +892,29 @@
       const evWrap = document.getElementById('tracker-evidence-wrap');
       const evImg = document.getElementById('tracker-evidence-img');
       if (report.evidenceImage) {
-        evImg.src = report.evidenceImage;
+        if (evImg.getAttribute('src') !== report.evidenceImage) {
+          evImg.src = report.evidenceImage;
+        }
         evWrap.hidden = false;
       } else {
-        evImg.src = '';
+        if (evImg.getAttribute('src')) evImg.removeAttribute('src');
         evWrap.hidden = true;
       }
 
-      C.renderMessagesThread(document.getElementById('student-messages-list'), messages, 'STUDENT');
+      const msgListEl = document.getElementById('student-messages-list');
+      const nextMsgSig = C.buildMessagesSignature(report.tokenId, messages);
+      if (nextMsgSig !== state.lastTrackerMessagesSig) {
+        state.lastTrackerMessagesSig = nextMsgSig;
+        C.renderMessagesThread(msgListEl, messages, 'STUDENT');
+      }
 
       emptyEl.hidden = true;
       detailEl.hidden = false;
     } catch (err) {
+      if (reqSeq !== state.trackerRequestSeq) return;
+      if (silent) return;
+      state.activeTrackerCode = null;
+      state.lastTrackerMessagesSig = '';
       C.setInlineAlert(errorEl, err.message);
       emptyEl.hidden = false;
       detailEl.hidden = true;
@@ -899,7 +925,7 @@
     if (state.trackerPollTimerId) return;
     state.trackerPollTimerId = window.setInterval(() => {
       if (state.studentTab === 'tracker' && state.activeTrackerCode && !document.hidden) {
-        loadTrackerTicket(state.activeTrackerCode);
+        loadTrackerTicket(state.activeTrackerCode, { silent: true });
       }
     }, 12000);
   }
