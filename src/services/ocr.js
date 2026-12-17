@@ -32,8 +32,18 @@ function ensureLocalTrainedData(targetDir = DEFAULT_TESSDATA_DIR) {
 
   for (const pack of langPacks) {
     const dest = path.join(targetDir, `${pack.code}.traineddata.gz`);
-    if (!fs.existsSync(dest)) {
-      fs.copyFileSync(pack.src, dest);
+    let needsCopy = !fs.existsSync(dest);
+    if (!needsCopy) {
+      try {
+        needsCopy = fs.statSync(dest).size === 0;
+      } catch {
+        needsCopy = true;
+      }
+    }
+    if (needsCopy) {
+      const tmpDest = `${dest}.tmp-${process.pid}`;
+      fs.copyFileSync(pack.src, tmpDest);
+      fs.renameSync(tmpDest, dest);
     }
   }
 
@@ -52,14 +62,29 @@ async function preprocessImageForOcr(imageBuffer) {
   }
 
   const base = sharp(imageBuffer, { failOn: 'none' }).rotate();
-  const [meta, stats] = await Promise.all([base.metadata(), base.stats()]);
-
-  const channels = stats.channels || [];
-  const rgbMeans = channels.slice(0, 3).map((c) => Number(c?.mean ?? 255));
-  const avgLuminance =
-    rgbMeans.length > 0
-      ? rgbMeans.reduce((sum, val) => sum + val, 0) / rgbMeans.length
-      : 255;
+  const [meta, rawStats] = await Promise.all([base.metadata(), base.stats()]);
+  let avgLuminance = 255;
+  if (rawStats.isOpaque === false) {
+    const flatGray = await sharp(imageBuffer, { failOn: 'none' })
+      .rotate()
+      .flatten({ background: '#ffffff' })
+      .grayscale()
+      .raw()
+      .toBuffer();
+    if (flatGray.length > 0) {
+      let sum = 0;
+      for (let i = 0; i < flatGray.length; i += 1) {
+        sum += flatGray[i];
+      }
+      avgLuminance = sum / flatGray.length;
+    }
+  } else {
+    const channels = rawStats.channels || [];
+    const rgbMeans = channels.slice(0, 3).map((c) => Number(c?.mean ?? 255));
+    if (rgbMeans.length > 0) {
+      avgLuminance = rgbMeans.reduce((sum, val) => sum + val, 0) / rgbMeans.length;
+    }
+  }
   const darkModeInverted = avgLuminance < 115;
 
   const origWidth = Number(meta.width || 0);

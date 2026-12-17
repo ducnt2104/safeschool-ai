@@ -257,7 +257,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
       const updated = await ReportModel.findOneAndUpdate(
         { tokenId },
         { $set: update },
-        { new: true }
+        { returnDocument: 'after' }
       ).lean();
       return updated ? sanitizeReport(updated) : null;
     },
@@ -282,6 +282,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
             pipeline: [
               { $match: { $expr: { $eq: ['$tokenId', '$$tid'] } } },
               { $sort: { createdAt: -1, _id: -1 } },
+              { $project: { content: 1, createdAt: 1 } },
             ],
             as: 'msgs',
           },
@@ -293,7 +294,9 @@ async function connectMongoDatabase(mongoUri, options = {}) {
             textContent: 1,
             ocrText: 1,
             studentNote: 1,
-            hasImage: { $cond: [{ $ifNull: ['$evidenceImage', false] }, true, false] },
+            hasImage: {
+              $and: [{ $ne: ['$evidenceImage', null] }, { $ne: ['$evidenceImage', ''] }],
+            },
             isDuplicate: 1,
             duplicateOfTokenId: 1,
             duplicateReason: 1,
@@ -346,6 +349,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         {
           tokenId: 1,
           textContent: 1,
+          studentNote: 1,
           ocrText: 1,
           imageHash: 1,
           imagePerceptualHash: 1,
@@ -470,15 +474,31 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         err.code = 'USERNAME_EXISTS';
         throw err;
       }
-      const created = await UserModel.create({
-        username: cleanUsername,
-        passwordHash,
-        fullName: String(fullName || '').trim(),
-        role,
-        isActive: true,
-        createdBy,
-      });
-      return sanitizeUser(created);
+      try {
+        const created = await UserModel.create({
+          username: cleanUsername,
+          passwordHash,
+          fullName: String(fullName || '').trim(),
+          role,
+          isActive: true,
+          createdBy,
+        });
+        return sanitizeUser(created);
+      } catch (err) {
+        if (err?.code === 11000) {
+          const dupErr = new Error('Tên đăng nhập đã tồn tại trong hệ thống.');
+          dupErr.status = 409;
+          dupErr.code = 'USERNAME_EXISTS';
+          throw dupErr;
+        }
+        if (err?.name === 'ValidationError') {
+          const valErr = new Error(err.message);
+          valErr.status = 400;
+          valErr.code = 'VALIDATION_ERROR';
+          throw valErr;
+        }
+        throw err;
+      }
     },
 
     async updateUser(id, updates = {}) {
@@ -514,7 +534,17 @@ async function connectMongoDatabase(mongoUri, options = {}) {
       if (updates.fullName !== undefined) target.fullName = String(updates.fullName).trim();
       if (updates.role !== undefined) target.role = updates.role;
       if (updates.isActive !== undefined) target.isActive = Boolean(updates.isActive);
-      await target.save();
+      try {
+        await target.save();
+      } catch (err) {
+        if (err?.name === 'ValidationError') {
+          const valErr = new Error(err.message);
+          valErr.status = 400;
+          valErr.code = 'VALIDATION_ERROR';
+          throw valErr;
+        }
+        throw err;
+      }
       return sanitizeUser(target);
     },
 
@@ -523,7 +553,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
       const updated = await UserModel.findByIdAndUpdate(
         id,
         { $set: { passwordHash } },
-        { new: true }
+        { returnDocument: 'after' }
       ).lean();
       return updated ? sanitizeUser(updated) : null;
     },

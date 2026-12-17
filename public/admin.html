@@ -252,6 +252,19 @@
               <div class="triage-header">
                 <h2 id="triage-heading"><i data-lucide="list-filter" aria-hidden="true"></i> Hàng đợi Triage Queue</h2>
 
+                <div class="triage-search-box">
+                  <label for="triage-search-input" class="visually-hidden">Tìm theo mã Token ID hoặc nội dung</label>
+                  <input
+                    type="text"
+                    id="triage-search-input"
+                    class="mono-input"
+                    placeholder="Tìm nhanh theo Token ID (vd: SH-...) hoặc từ khóa..."
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                  >
+                </div>
+
                 <div class="filter-group">
                   <span class="filter-label">Mức độ rủi ro:</span>
                   <div class="filter-chips" id="risk-filter-chips" role="group" aria-label="Lọc theo mức độ rủi ro">

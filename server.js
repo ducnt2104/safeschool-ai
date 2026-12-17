@@ -269,14 +269,18 @@ function createApp(options = {}) {
   const analyzeCache = new Map();
 
   function computeAnalyzeCacheKey(text, ocrText, imageHash) {
+    const normText = normalizeText(text);
+    const normOcr = normalizeText(ocrText);
     const hash = crypto.createHash('sha256');
     hash.update(String(geminiModel || ''));
     hash.update('\0');
-    hash.update(normalizeText(text));
+    hash.update(normText);
     hash.update('\0');
-    hash.update(normalizeText(ocrText));
-    hash.update('\0');
-    hash.update(String(imageHash || ''));
+    hash.update(normOcr);
+    if (!normText && !normOcr) {
+      hash.update('\0');
+      hash.update(String(imageHash || ''));
+    }
     return hash.digest('hex');
   }
 
@@ -318,6 +322,24 @@ function createApp(options = {}) {
       sub.res.write(frame);
       if (typeof sub.res.flush === 'function') {
         sub.res.flush();
+      }
+    }
+  }
+
+  function revokeCounselorAlerts(userId) {
+    const targetId = String(userId || '');
+    if (!targetId) return;
+    for (const sub of alertSubscribers) {
+      if (String(sub.user?.id || '') === targetId) {
+        try {
+          if (!sub.res.writableEnded && !sub.res.destroyed) {
+            sub.res.write(`event: account_revoked\ndata: {"reason":"REVOKED"}\n\n`);
+            sub.res.end();
+          }
+        } catch {
+          // Ignore close error
+        }
+        alertSubscribers.delete(sub);
       }
     }
   }
@@ -396,6 +418,7 @@ function createApp(options = {}) {
 
     const recentReports = await db.findRecentForDeduplication(200);
 
+    let dupImg = null;
     if (parsedImage) {
       imageHash = computeSha256(parsedImage.buffer);
       try {
@@ -404,50 +427,65 @@ function createApp(options = {}) {
         imagePerceptualHash = null;
       }
 
-      const dupImg = findDuplicateImage({
+      dupImg = findDuplicateImage({
         imageHash,
         imagePerceptualHash,
         recentReports,
       });
 
-      if (dupImg) {
-        ocrText = dupImg.matchedReport.ocrText || '';
-        ocrMeta.fromCache = true;
-        const matchedTextNorm = normalizeText(dupImg.matchedReport.textContent || '');
-        const incomingTextNorm = normalizeText(cleanText);
+      const matchedTextNorm = dupImg
+        ? normalizeText(
+            [dupImg.matchedReport.textContent, dupImg.matchedReport.studentNote]
+              .filter(Boolean)
+              .join('\n')
+          )
+        : '';
+      const incomingTextNorm = normalizeText(aiInputText);
 
-        // Nếu chỉ gửi ảnh trùng hoặc văn bản kèm theo cũng giống -> tái sử dụng trọn vẹn kết quả AI
-        if (!incomingTextNorm || incomingTextNorm === matchedTextNorm) {
-          isDuplicate = true;
-          duplicateOfTokenId = dupImg.matchedReport.tokenId;
-          duplicateReason = dupImg.reason;
-          similarityScore = dupImg.similarity;
+      // Chỉ bỏ qua Local OCR khi trùng khớp tuyệt đối SHA-256 (IMAGE_EXACT).
+      // Với IMAGE_SIMILAR (dHash), vẫn chạy Local OCR (0 Token Cloud) để tránh nhầm ảnh chat khác chữ cùng giao diện.
+      if (dupImg && dupImg.reason === 'IMAGE_EXACT') {
+        const cachedOcr = dupImg.matchedReport.ocrText || '';
+        const hasReusableOcr = Boolean(cachedOcr) || !ocrService?.enabled;
+        if (hasReusableOcr) {
+          ocrText = cachedOcr;
+          ocrMeta.fromCache = true;
+          if (!incomingTextNorm || incomingTextNorm === matchedTextNorm) {
+            isDuplicate = true;
+            duplicateOfTokenId = dupImg.matchedReport.tokenId;
+            duplicateReason = dupImg.reason;
+            similarityScore = dupImg.similarity;
 
-          if (typeof onStage === 'function') {
-            onStage('dedup_hit', 'Phát hiện ảnh trùng lặp — tái sử dụng kết quả phân tích tiết kiệm Token AI...', 95);
+            if (typeof onStage === 'function') {
+              onStage(
+                'dedup_hit',
+                'Phát hiện ảnh trùng lặp — tái sử dụng kết quả phân tích tiết kiệm Token AI...',
+                95
+              );
+            }
+
+            const coreText = [cleanText || cleanNote, ocrText].filter(Boolean).join('\n').trim();
+            return {
+              analysis: buildAnalysisFromReport(dupImg.matchedReport),
+              ocrText,
+              ocrMeta,
+              imageHash,
+              imagePerceptualHash,
+              contentHash: computeContentHash(coreText),
+              contentTokens: tokenizeText(coreText),
+              isDuplicate,
+              duplicateOfTokenId,
+              duplicateReason,
+              similarityScore,
+              cached: true,
+              usedFallback: false,
+              modelUsed: 'dedup-cache',
+            };
           }
-
-          const coreText = [cleanText || cleanNote, ocrText].filter(Boolean).join('\n').trim();
-          return {
-            analysis: buildAnalysisFromReport(dupImg.matchedReport),
-            ocrText,
-            ocrMeta,
-            imageHash,
-            imagePerceptualHash,
-            contentHash: computeContentHash(coreText),
-            contentTokens: tokenizeText(coreText),
-            isDuplicate,
-            duplicateOfTokenId,
-            duplicateReason,
-            similarityScore,
-            cached: true,
-            usedFallback: false,
-            modelUsed: 'dedup-cache',
-          };
         }
       }
 
-      if (!dupImg && ocrService) {
+      if (!ocrMeta.fromCache && ocrService) {
         if (typeof onStage === 'function') {
           onStage('ocr', 'Local OCR đang trích xuất văn bản tiếng Việt & Anh từ ảnh...', 38);
         }
@@ -477,7 +515,11 @@ function createApp(options = {}) {
       recentReports,
     });
 
-    if (dupText) {
+    const incomingNoteNorm = normalizeText(cleanNote);
+    const matchedNoteNorm = dupText ? normalizeText(dupText.matchedReport.studentNote || '') : '';
+    const hasNewUnanalyzedNote = Boolean(incomingNoteNorm) && incomingNoteNorm !== matchedNoteNorm;
+
+    if (dupText && !hasNewUnanalyzedNote) {
       isDuplicate = true;
       duplicateOfTokenId = dupText.matchedReport.tokenId;
       duplicateReason = dupText.reason;
@@ -499,6 +541,44 @@ function createApp(options = {}) {
         duplicateOfTokenId,
         duplicateReason,
         similarityScore,
+        cached: true,
+        usedFallback: false,
+        modelUsed: 'dedup-cache',
+      };
+    }
+
+    if (
+      dupImg &&
+      dupImg.reason === 'IMAGE_SIMILAR' &&
+      Number(dupImg.distance) <= 3 &&
+      !normalizeText(ocrText) &&
+      !normalizeText(dupImg.matchedReport.ocrText || '') &&
+      normalizeText(aiInputText) ===
+        normalizeText(
+          [dupImg.matchedReport.textContent, dupImg.matchedReport.studentNote]
+            .filter(Boolean)
+            .join('\n')
+        )
+    ) {
+      if (typeof onStage === 'function') {
+        onStage(
+          'dedup_hit',
+          'Phát hiện ảnh tương đồng cao — tái sử dụng kết quả phân tích tiết kiệm Token AI...',
+          95
+        );
+      }
+      return {
+        analysis: buildAnalysisFromReport(dupImg.matchedReport),
+        ocrText,
+        ocrMeta,
+        imageHash,
+        imagePerceptualHash,
+        contentHash,
+        contentTokens,
+        isDuplicate: true,
+        duplicateOfTokenId: dupImg.matchedReport.tokenId,
+        duplicateReason: dupImg.reason,
+        similarityScore: dupImg.similarity,
         cached: true,
         usedFallback: false,
         modelUsed: 'dedup-cache',
@@ -1156,7 +1236,10 @@ function createApp(options = {}) {
           imagePerceptualHash = null;
         }
       }
-      const combined = `${reported_text.trim()}\n${ocr_text.trim()}`.trim();
+      const combined = [reported_text.trim() || student_note.trim(), ocr_text.trim()]
+        .filter(Boolean)
+        .join('\n')
+        .trim();
       const contentHash = computeContentHash(combined);
       const contentTokens = tokenizeText(combined);
 
@@ -1254,9 +1337,26 @@ function createApp(options = {}) {
         let aiReply = buildInstantChatFirstAid(parsed.data.content);
         if (apiKeyPool.hasKeys() || hasCustomAiRunner) {
           try {
+            const ticketCtx = await db.getReportWithMessages(tokenId);
+            const history = [];
+            if (ticketCtx?.report) {
+              const summaryParts = [
+                `Hồ sơ ${ticketCtx.report.tokenId} (Mức ${ticketCtx.report.riskLevel} - ${ticketCtx.report.category})`,
+                ticketCtx.report.textContent ? `Nội dung: ${ticketCtx.report.textContent.slice(0, 400)}` : '',
+                ticketCtx.report.ocrText ? `OCR từ ảnh: ${ticketCtx.report.ocrText.slice(0, 400)}` : '',
+              ].filter(Boolean);
+              history.push({ role: 'user', text: summaryParts.join(' | ') });
+              const prevMsgs = (ticketCtx.messages || []).slice(0, -1).slice(-6);
+              for (const m of prevMsgs) {
+                history.push({
+                  role: m.senderRole === 'STUDENT' ? 'user' : 'assistant',
+                  text: String(m.content || '').slice(0, 600),
+                });
+              }
+            }
             const chatRes = await aiRunner.chat({
               message: parsed.data.content,
-              history: [],
+              history,
             });
             if (chatRes?.reply) aiReply = chatRes.reply;
           } catch {
@@ -1743,6 +1843,9 @@ function createApp(options = {}) {
       if (!updated) {
         return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
       }
+      if (!updated.isActive) {
+        revokeCounselorAlerts(updated.id);
+      }
       return res.json({ ok: true, user: updated });
     } catch (err) {
       if (err.status) {
@@ -1793,6 +1896,7 @@ function createApp(options = {}) {
       if (!deleted) {
         return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
       }
+      revokeCounselorAlerts(deleted.id);
       return res.json({ ok: true, user: deleted });
     } catch (err) {
       if (err.status) {

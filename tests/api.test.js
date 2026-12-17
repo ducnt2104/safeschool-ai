@@ -20,8 +20,9 @@ const {
   findDuplicateImage,
   findDuplicateContent,
 } = require('../src/services/dedup');
-const { createOcrService } = require('../src/services/ocr');
+const { createOcrService, preprocessImageForOcr } = require('../src/services/ocr');
 const { hashPassword } = require('../src/services/auth');
+const { createGeminiAiRunner } = require('../src/services/aiAnalyzer');
 
 const SAMPLE_PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
@@ -577,7 +578,16 @@ test('Admin/Counselor Portal: JWT Auth, Brute-Force Lockout, Strict RBAC, Level 
   assert.equal(counselorReply.data.status, 'in_progress');
   assert.equal(counselorReply.data.message.senderRole, 'COUNSELOR');
 
-  // 6. SUPER_ADMIN khóa tài khoản COUNSELOR -> COUNSELOR bị chặn ngay cả khi giữ JWT cũ
+  // 6. SUPER_ADMIN khóa tài khoản COUNSELOR -> SSE stream nhận account_revoked và COUNSELOR bị chặn ngay cả khi giữ JWT cũ
+  const revokeAbort = new AbortController();
+  const counselorStreamRes = await fetch(`${ctx.baseUrl}/api/counselor/alerts/stream`, {
+    headers: counselorHeaders,
+    signal: revokeAbort.signal,
+  });
+  assert.equal(counselorStreamRes.status, 200);
+  const revokeReader = counselorStreamRes.body.getReader();
+  await revokeReader.read(); // connected event
+
   const lockRes = await ctx.request(`/api/admin/users/${counselorId}`, {
     method: 'PATCH',
     headers: adminHeaders,
@@ -585,6 +595,11 @@ test('Admin/Counselor Portal: JWT Auth, Brute-Force Lockout, Strict RBAC, Level 
   });
   assert.equal(lockRes.status, 200);
   assert.equal(lockRes.data.user.isActive, false);
+
+  const revokeChunk = await revokeReader.read();
+  assert.match(new TextDecoder().decode(revokeChunk.value || new Uint8Array()), /event: account_revoked/);
+  await revokeReader.cancel().catch(() => {});
+  revokeAbort.abort();
 
   const blockedAfterLock = await ctx.request('/api/counselor/dashboard', {
     headers: counselorHeaders,
@@ -735,4 +750,198 @@ test('Edge cases: parseImageDataUrl, /api/analyze strict checks, static assets, 
   const logoutRes = await ctx.request('/api/auth/logout', { method: 'POST' });
   assert.equal(logoutRes.status, 200);
   assert.match(logoutRes.headers.get('set-cookie') || '', /safeschool_token=;/);
+});
+
+test('Regression: visually similar chat screenshots with different OCR text & studentNote must NOT collide in dedup', async (t) => {
+  const ocrService = createOcrService({ enabled: true });
+
+  const makeChatScreenshot = (line1, line2) =>
+    Buffer.from(
+      `<svg width="420" height="600" xmlns="http://www.w3.org/2000/svg">
+        <rect width="100%" height="100%" fill="#0f172a"/>
+        <rect x="0" y="0" width="420" height="56" fill="#1e293b"/>
+        <text x="20" y="35" font-family="Arial, sans-serif" font-size="20" fill="#ffffff">Nhom lop 11A</text>
+        <rect x="20" y="90" width="360" height="100" rx="16" fill="#334155"/>
+        <text x="35" y="130" font-family="Arial, sans-serif" font-size="20" fill="#ffffff">${line1}</text>
+        <text x="35" y="165" font-family="Arial, sans-serif" font-size="20" fill="#ffffff">${line2}</text>
+        <rect x="0" y="540" width="420" height="60" fill="#1e293b"/>
+      </svg>`
+    );
+
+  const img1 = await sharp(
+    makeChatScreenshot('Chieu nay di uong tra sua nha em', 'Chuc em thi tot mon toan nha')
+  )
+    .png()
+    .toBuffer();
+  const img2 = await sharp(
+    makeChatScreenshot('Chieu nay tao chan danh may nha', 'Tao se giet may neu bao thay')
+  )
+    .png()
+    .toBuffer();
+
+  // Xác minh 2 ảnh này thực sự có dHash gần nhau (<= 6 bit)
+  const h1 = await computeImageDHash(img1);
+  const h2 = await computeImageDHash(img2);
+  assert.ok(hammingDistanceHex(h1, h2) <= 6, 'Test fixture screenshots should share structural dHash');
+
+  const ctx = await startTestServer({
+    ocrService,
+    aiRunner: {
+      async analyze(payload) {
+        ctx.capturedCalls.analyze.push(payload);
+        const combined = `${payload.text || ''}\n${payload.ocrText || ''}`.toLowerCase();
+        if (combined.includes('giet') || combined.includes('danh') || combined.includes('tự tử')) {
+          return makeAnalysisStub({ risk_level: 3, category: 'Đe dọa bạo lực / Tống tiền' });
+        }
+        return makeAnalysisStub({ risk_level: 1, category: 'Bình thường / Không có dấu hiệu bắt nạt' });
+      },
+      async chat(payload) {
+        ctx.capturedCalls.chat.push(payload);
+        return { reply: 'Đã nắm ngữ cảnh hồ sơ để tư vấn.', interactionId: 'int-ctx-1' };
+      },
+    },
+  });
+  t.after(() => ctx.close());
+
+  const r1 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: { imageDataUrl: `data:image/png;base64,${img1.toString('base64')}` },
+  });
+  assert.equal(r1.status, 201);
+  assert.equal(r1.data.report.riskLevel, 1);
+
+  const r2 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: { imageDataUrl: `data:image/png;base64,${img2.toString('base64')}` },
+  });
+  assert.equal(r2.status, 201);
+  assert.equal(r2.data.deduplication.isDuplicate, false);
+  assert.equal(r2.data.report.riskLevel, 3);
+  assert.equal(ctx.capturedCalls.analyze.length, 2);
+
+  // Kiểm tra studentNote khác nhau với cùng textContent không bị gộp trùng lặp
+  await ctx.request('/api/reports', {
+    method: 'POST',
+    body: { text: 'Bạn cùng lớp nói xấu em trên mạng', student_note: 'Mọi chuyện nhẹ nhàng thôi' },
+  });
+  const r4 = await ctx.request('/api/reports', {
+    method: 'POST',
+    body: {
+      text: 'Bạn cùng lớp nói xấu em trên mạng',
+      student_note: 'Nhưng hôm nay bạn dọa giết em và em muốn tự tử',
+    },
+  });
+  assert.equal(r4.status, 201);
+  assert.equal(r4.data.deduplication.isDuplicate, false);
+  assert.equal(r4.data.report.riskLevel, 3);
+
+  // Kiểm tra askAi: true trong ticket gửi kèm ngữ cảnh hồ sơ vào history
+  const msgWithAi = await ctx.request(`/api/reports/${r2.data.report.tokenId}/messages`, {
+    method: 'POST',
+    body: { content: 'Em sợ quá giờ làm sao ạ?', askAi: true },
+  });
+  assert.equal(msgWithAi.status, 201);
+  assert.ok(ctx.capturedCalls.chat.length >= 1);
+  const lastChatCall = ctx.capturedCalls.chat[ctx.capturedCalls.chat.length - 1];
+  assert.ok(Array.isArray(lastChatCall.history) && lastChatCall.history.length >= 1);
+  assert.match(lastChatCall.history[0].text, new RegExp(r2.data.report.tokenId));
+});
+
+test('Regression: transparent PNG OCR does not invert to dark mode, cross-key chat 403 falls back cleanly, and cookie Secure matches HTTPS', async (t) => {
+  // 1. Transparent RGBA PNG (black text on transparent background) must NOT trigger darkModeInverted
+  const transparentSvg = Buffer.from(
+    `<svg width="640" height="160" xmlns="http://www.w3.org/2000/svg">
+      <text x="20" y="90" font-family="Arial, sans-serif" font-size="36" fill="#000000">Dung bat nat ban be</text>
+    </svg>`
+  );
+  const transparentPng = await sharp(transparentSvg).png().toBuffer();
+  const prep = await preprocessImageForOcr(transparentPng);
+  assert.equal(prep.darkModeInverted, false);
+  const ocrSvc = createOcrService({ enabled: true });
+  t.after(() => ocrSvc.terminate());
+  const ocrOut = await ocrSvc.extractText(transparentPng);
+  assert.equal(ocrOut.darkModeInverted, false);
+  assert.match(ocrOut.text, /bat nat/i);
+
+  // 2. Cross-key previousInteractionId 403 fallback does NOT cooldown a valid key
+  const pool = createApiKeyPool('Key1;Key2');
+  const seenPrevFlags = [];
+  const runner = createGeminiAiRunner({
+    apiKeyPool: pool,
+    model: 'gemini-3.5-flash-lite',
+    clientFactory: (apiKey) => ({
+      interactions: {
+        async create(params) {
+          seenPrevFlags.push({ apiKey, hasPrev: Boolean(params.previous_interaction_id) });
+          if (apiKey === 'Key1') {
+            const err = new Error('RESOURCE_EXHAUSTED');
+            err.status = 429;
+            throw err;
+          }
+          if (params.previous_interaction_id) {
+            const err = new Error('PERMISSION_DENIED on previous_interaction_id');
+            err.status = 403;
+            throw err;
+          }
+          if (params.stream) {
+            return (async function* () {
+              yield { event_type: 'step.delta', delta: { type: 'text', text: 'Tra loi thanh cong ' } };
+              yield { event_type: 'step.delta', delta: { type: 'text', text: 'qua history fallback' } };
+              yield { event_type: 'interaction.completed', interaction: { id: 'int-k2-stream' } };
+            })();
+          }
+          return { output_text: 'Tra loi thanh cong qua history fallback', id: 'int-k2-1' };
+        },
+      },
+    }),
+  });
+  const chatOk = await runner.chat({
+    message: 'Em can ho tro',
+    previousInteractionId: 'int-from-key1',
+    history: [{ role: 'user', text: 'Truoc do em bi treu choc' }],
+  });
+  assert.equal(chatOk.reply, 'Tra loi thanh cong qua history fallback');
+  assert.equal(pool.getPoolStatus().coolingDownKeys, 1);
+  assert.deepEqual(seenPrevFlags, [
+    { apiKey: 'Key1', hasPrev: true },
+    { apiKey: 'Key2', hasPrev: true },
+    { apiKey: 'Key2', hasPrev: false },
+  ]);
+
+  // Verify chatStream also falls back cleanly on 403 previous_interaction_id
+  const streamChunks = [];
+  const chatStreamOk = await runner.chatStream({
+    message: 'Stream fallback check',
+    previousInteractionId: 'int-from-key1',
+    history: [{ role: 'user', text: 'Context' }],
+    onDelta: (d) => streamChunks.push(d),
+  });
+  assert.equal(chatStreamOk.reply, 'Tra loi thanh cong qua history fallback');
+  assert.equal(pool.getPoolStatus().coolingDownKeys, 1);
+
+  // 3. NODE_ENV=production over HTTP vs HTTPS cookie Secure flag
+  const prevNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  t.after(() => {
+    process.env.NODE_ENV = prevNodeEnv;
+  });
+  const ctx = await startTestServer({ adminUser: 'admin', adminPass: 'RootPass@2026' });
+  t.after(() => ctx.close());
+
+  const httpLogin = await ctx.request('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'admin', password: 'RootPass@2026' },
+  });
+  assert.equal(httpLogin.status, 200);
+  const httpCookie = httpLogin.headers.get('set-cookie') || '';
+  assert.doesNotMatch(httpCookie, /;\s*Secure/i);
+
+  const httpsLogin = await ctx.request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'x-forwarded-proto': 'https' },
+    body: { username: 'admin', password: 'RootPass@2026' },
+  });
+  assert.equal(httpsLogin.status, 200);
+  const httpsCookie = httpsLogin.headers.get('set-cookie') || '';
+  assert.match(httpsCookie, /;\s*Secure/i);
 });

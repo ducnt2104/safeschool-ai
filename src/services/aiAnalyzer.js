@@ -2,6 +2,7 @@
 
 const { GoogleGenAI } = require('@google/genai');
 const { z } = require('zod');
+const { isKeyRotationError } = require('./apiKeyPool');
 
 const FAST_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const SECONDARY_MODEL = 'gemini-3.8-flash';
@@ -296,7 +297,7 @@ function buildChatTranscriptPrompt(message, history) {
   return `Ngữ cảnh hội thoại trước đó:\n${recent.join('\n')}\n\nCâu hỏi mới của học sinh: ${message}`;
 }
 
-function createGeminiAiRunner({ apiKeyPool, model: configuredModel } = {}) {
+function createGeminiAiRunner({ apiKeyPool, model: configuredModel, clientFactory } = {}) {
   const primaryModel = resolveDefaultModel(configuredModel);
   const clientPool = new Map();
   const modelCooldownUntil = new Map();
@@ -308,7 +309,8 @@ function createGeminiAiRunner({ apiKeyPool, model: configuredModel } = {}) {
         const oldest = clientPool.keys().next().value;
         clientPool.delete(oldest);
       }
-      client = new GoogleGenAI({ apiKey });
+      client =
+        typeof clientFactory === 'function' ? clientFactory(apiKey) : new GoogleGenAI({ apiKey });
       clientPool.set(apiKey, client);
     }
     return client;
@@ -338,15 +340,8 @@ function createGeminiAiRunner({ apiKeyPool, model: configuredModel } = {}) {
         lastError = error;
         const status = Number(error?.status || error?.statusCode || 0);
         const msgLower = String(error?.message || '').toLowerCase();
-        // Lỗi key/quota (429/403/401) cần ném ra ngay để apiKeyPool xoay sang API Key khác
-        if (
-          status === 429 ||
-          status === 403 ||
-          status === 401 ||
-          msgLower.includes('resource_exhausted') ||
-          msgLower.includes('quota') ||
-          msgLower.includes('api_key_invalid')
-        ) {
+        // Lỗi key/quota (429/403/401/quota/invalid) cần ném ra ngay để apiKeyPool xoay sang API Key khác
+        if (isKeyRotationError(error)) {
           throw error;
         }
         if (String(error?.name || '').toLowerCase() === 'timeouterror' || msgLower.includes('timeout')) {
@@ -492,7 +487,7 @@ function createGeminiAiRunner({ apiKeyPool, model: configuredModel } = {}) {
             return await sendChat(model, true, requestOptions);
           } catch (err) {
             const status = Number(err?.status || err?.statusCode || 0);
-            if (status === 400 || status === 404) {
+            if (status === 400 || status === 403 || status === 404) {
               return sendChat(model, false, requestOptions);
             }
             throw err;
@@ -540,7 +535,7 @@ function createGeminiAiRunner({ apiKeyPool, model: configuredModel } = {}) {
               return await openStream(model, true, requestOptions);
             } catch (err) {
               const status = Number(err?.status || err?.statusCode || 0);
-              if (status === 400 || status === 404) {
+              if (status === 400 || status === 403 || status === 404) {
                 return openStream(model, false, requestOptions);
               }
               throw err;

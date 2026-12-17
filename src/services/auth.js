@@ -64,11 +64,16 @@ function extractAuthToken(req) {
   return null;
 }
 
+function isSecureRequest(req) {
+  const forwardedProto = String(req?.get?.('x-forwarded-proto') || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return Boolean(req?.secure) || forwardedProto === 'https';
+}
+
 function setAuthCookie(res, token, req) {
-  const isHttps =
-    Boolean(req?.secure) ||
-    String(req?.get?.('x-forwarded-proto') || '').toLowerCase() === 'https' ||
-    process.env.NODE_ENV === 'production';
+  const isHttps = isSecureRequest(req);
 
   res.cookie(AUTH_COOKIE_NAME, token, {
     httpOnly: true,
@@ -80,10 +85,7 @@ function setAuthCookie(res, token, req) {
 }
 
 function clearAuthCookie(res, req) {
-  const isHttps =
-    Boolean(req?.secure) ||
-    String(req?.get?.('x-forwarded-proto') || '').toLowerCase() === 'https' ||
-    process.env.NODE_ENV === 'production';
+  const isHttps = isSecureRequest(req);
 
   res.clearCookie(AUTH_COOKIE_NAME, {
     httpOnly: true,
@@ -98,20 +100,29 @@ function clearAuthCookie(res, req) {
  */
 function createLoginRateLimiter(options = {}) {
   const maxAttempts = Number(options.maxAttempts || 5);
+  const maxIpAttempts = Number(options.maxIpAttempts || Math.max(25, maxAttempts * 5));
   const windowMs = Number(options.windowMs || 15 * 60 * 1000);
   const lockMs = Number(options.lockMs || 15 * 60 * 1000);
   const salt = crypto.randomBytes(16).toString('hex');
   const buckets = new Map();
 
-  function makeBucketKey(req, username) {
+  function hashIp(req) {
     const rawSource = String(req.ip || req.socket?.remoteAddress || 'local');
-    const hashedSource = crypto
+    return crypto
       .createHmac('sha256', salt)
       .update(rawSource)
       .digest('hex')
       .slice(0, 16);
+  }
+
+  function makeBucketKey(req, username) {
+    const hashedSource = hashIp(req);
     const normalizedUser = String(username || '').trim().toLowerCase();
     return `${hashedSource}:${normalizedUser}`;
+  }
+
+  function makeIpBucketKey(req) {
+    return `ip:${hashIp(req)}`;
   }
 
   function cleanupExpired(now) {
@@ -123,12 +134,10 @@ function createLoginRateLimiter(options = {}) {
     }
   }
 
-  function checkLimit(req, username) {
+  function checkBucket(key, limit) {
     const now = Date.now();
-    cleanupExpired(now);
-    const key = makeBucketKey(req, username);
     const entry = buckets.get(key);
-    if (!entry) return { allowed: true, remaining: maxAttempts };
+    if (!entry) return { allowed: true, remaining: limit };
 
     if (entry.lockedUntil > now) {
       const retryAfterSeconds = Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000));
@@ -137,25 +146,37 @@ function createLoginRateLimiter(options = {}) {
 
     if (now - entry.firstAttemptAt > windowMs) {
       buckets.delete(key);
-      return { allowed: true, remaining: maxAttempts };
+      return { allowed: true, remaining: limit };
     }
 
-    return { allowed: true, remaining: Math.max(0, maxAttempts - entry.failures) };
+    return { allowed: true, remaining: Math.max(0, limit - entry.failures) };
   }
 
-  function recordFailure(req, username) {
+  function checkLimit(req, username) {
     const now = Date.now();
-    const key = makeBucketKey(req, username);
+    cleanupExpired(now);
+    const ipCheck = checkBucket(makeIpBucketKey(req), maxIpAttempts);
+    if (!ipCheck.allowed) return ipCheck;
+    return checkBucket(makeBucketKey(req, username), maxAttempts);
+  }
+
+  function incrementBucket(key, limit) {
+    const now = Date.now();
     let entry = buckets.get(key);
     if (!entry || now - entry.firstAttemptAt > windowMs) {
       entry = { failures: 0, firstAttemptAt: now, lockedUntil: 0 };
     }
     entry.failures += 1;
-    if (entry.failures >= maxAttempts) {
+    if (entry.failures >= limit) {
       entry.lockedUntil = now + lockMs;
     }
     buckets.set(key, entry);
     return entry;
+  }
+
+  function recordFailure(req, username) {
+    incrementBucket(makeIpBucketKey(req), maxIpAttempts);
+    return incrementBucket(makeBucketKey(req, username), maxAttempts);
   }
 
   function resetLimit(req, username) {

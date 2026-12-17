@@ -151,6 +151,7 @@ function findDuplicateImage({ imageHash, imagePerceptualHash, recentReports }) {
     if (bestMatch) {
       return {
         reason: 'IMAGE_SIMILAR',
+        distance: bestDist,
         similarity: Number(((64 - bestDist) / 64).toFixed(3)),
         matchedReport: bestMatch,
       };
@@ -196,7 +197,11 @@ function findDuplicateContent({ combinedText, contentHash, contentTokens, recent
     const candidateTokens =
       Array.isArray(report.contentTokens) && report.contentTokens.length > 0
         ? report.contentTokens
-        : tokenizeText(`${report.textContent || ''} ${report.ocrText || ''}`);
+        : tokenizeText(
+            [report.textContent, report.ocrText].filter(Boolean).join(' ') ||
+              report.studentNote ||
+              ''
+          );
     if (candidateTokens.length === 0) continue;
 
     const jaccard = jaccardSimilarity(targetTokens, candidateTokens);

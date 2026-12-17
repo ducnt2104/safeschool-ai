@@ -27,7 +27,7 @@
   --accent-primary: #0f766e;
   --accent-secondary: #0284c7;
 
-  /* Mức độ cảnh báo (WCAG AA contrast >= 4.5:1) */
+  /* Mức độ cảnh báo 3 cấp độ (WCAG AA contrast >= 4.5:1) */
   --risk-low-text: #047857;
   --risk-low-bg: #ecfdf5;
   --risk-low-border: #a7f3d0;
@@ -36,13 +36,9 @@
   --risk-medium-bg: #fffbeb;
   --risk-medium-border: #fcd34d;
 
-  --risk-high-text: #9a3412;
-  --risk-high-bg: #fff7ed;
-  --risk-high-border: #fdba74;
-
-  --risk-critical-text: #9f1239;
-  --risk-critical-bg: #fff1f2;
-  --risk-critical-border: #fda4af;
+  --risk-urgent-text: #9f1239;
+  --risk-urgent-bg: #fff1f2;
+  --risk-urgent-border: #fda4af;
 
   --radius-sm: 8px;
   --radius-md: 12px;
@@ -1033,8 +1029,8 @@ textarea:user-invalid {
 }
 
 .risk-banner.risk-level-3 {
-  background: var(--risk-critical-bg);
-  border-color: var(--risk-critical-border);
+  background: var(--risk-urgent-bg);
+  border-color: var(--risk-urgent-border);
 }
 
 .risk-banner-top {
@@ -1072,9 +1068,9 @@ textarea:user-invalid {
 }
 
 .risk-pill.risk-level-3 {
-  color: var(--risk-critical-text);
+  color: var(--risk-urgent-text);
   background: #ffe4e6;
-  border-color: var(--risk-critical-border);
+  border-color: var(--risk-urgent-border);
 }
 
 .status-pill.status-pending {
@@ -1716,8 +1712,8 @@ details[open] > summary::after {
 
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 12px;
   margin-bottom: 20px;
 }
 
@@ -2269,6 +2265,16 @@ html.dark .filter-chip.is-active {
   color: #042f2e;
   border-color: #2dd4bf;
   font-weight: 700;
+}
+
+html.dark .tab-btn:hover:not(.is-active) {
+  background: rgba(45, 212, 191, 0.12);
+  border-color: rgba(45, 212, 191, 0.45);
+  color: #2dd4bf;
+}
+
+html.dark .btn-link-danger {
+  color: #fda4af;
 }
 
 html.dark .btn-primary {
@@ -3122,7 +3128,6 @@ html.dark .chat-streaming-cursor::after {
   }
 
   .site-header,
-  .site-header,
   .site-footer,
   .dashboard-actions,
   .triage-split,
@@ -3657,10 +3662,18 @@ html.dark .btn-danger-outline:hover:not(:disabled) {
   color: var(--text-muted);
 }
 
-.filter-chip.chip-level-3.is-active {
+.filter-chip.chip-level-3.is-active,
+html.dark .filter-chip.chip-level-3.is-active {
   background: #e11d48;
   border-color: #e11d48;
   color: #ffffff;
+}
+
+.triage-search-box input {
+  min-height: 44px;
+  padding: 8px 12px;
+  font-size: 0.88rem;
+  text-transform: none;
 }
 
 .mobile-back-row {

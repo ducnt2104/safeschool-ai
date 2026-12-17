@@ -18,6 +18,7 @@
     analyzeAbortController: null,
     chatAbortController: null,
     breathingTimerId: null,
+    trackerPollTimerId: null,
   };
 
   async function loadServerConfig() {
@@ -699,10 +700,14 @@
         instantBanner.hidden = false;
       }
 
+      document.getElementById('analysis-result-content').hidden = true;
+      document.getElementById('analysis-empty-state').hidden = false;
       document.getElementById('ticket-receipt').hidden = true;
       document.getElementById('result-ocr-block').hidden = true;
       document.getElementById('result-dedup-chip').hidden = true;
       document.getElementById('result-latency-chip').hidden = true;
+      document.getElementById('result-evidence-excerpt-block').hidden = true;
+      document.getElementById('result-legal-impact-block').hidden = true;
 
       submitBtn.disabled = true;
       loadingEl.hidden = false;
@@ -750,6 +755,13 @@
         updateAnalyzeStage('done', 'Hoàn tất phân tích & đã cấp Mã Tra Cứu Ẩn Danh', 100);
         renderReportOutcome(finalPayload);
 
+        if (window.innerWidth < 960) {
+          document.getElementById('analysis-result-panel')?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'start',
+          });
+        }
+
         const tokenId = finalPayload.report?.tokenId;
         if (tokenId) {
           C.showToast(`Đã tiếp nhận ẩn danh! Mã tra cứu của bạn: ${tokenId}`, 'success');
@@ -765,9 +777,9 @@
         window.clearInterval(elapsedInterval);
         if (state.analyzeAbortController === abortCtrl) {
           state.analyzeAbortController = null;
+          submitBtn.disabled = false;
+          loadingEl.hidden = true;
         }
-        submitBtn.disabled = false;
-        loadingEl.hidden = true;
       }
     });
 
@@ -881,6 +893,15 @@
       emptyEl.hidden = false;
       detailEl.hidden = true;
     }
+  }
+
+  function startTrackerPolling() {
+    if (state.trackerPollTimerId) return;
+    state.trackerPollTimerId = window.setInterval(() => {
+      if (state.studentTab === 'tracker' && state.activeTrackerCode && !document.hidden) {
+        loadTrackerTicket(state.activeTrackerCode);
+      }
+    }, 12000);
   }
 
   function initTracker() {
@@ -1049,9 +1070,9 @@
     } finally {
       if (state.chatAbortController === abortCtrl) {
         state.chatAbortController = null;
+        sendBtn.disabled = false;
+        input.focus();
       }
-      sendBtn.disabled = false;
-      input.focus();
     }
   }
 
@@ -1111,6 +1132,7 @@
     },
     {
       targetId: 'tab-tracker',
+      mobileSelector: '.mobile-bottom-nav [data-tab="tracker"]',
       tab: 'analyzer',
       title: '3. Tra cứu & Nhắn tin 2 chiều bảo mật',
       description:
@@ -1119,6 +1141,7 @@
     },
     {
       targetId: 'tab-handbook',
+      mobileSelector: '.mobile-bottom-nav [data-tab="handbook"]',
       tab: 'analyzer',
       title: '4. Trợ lý AI Sơ cứu Tâm lý 24/7',
       description:
@@ -1226,7 +1249,10 @@
       const step = TOUR_STEPS[tourState.stepIndex];
       let target = step ? document.getElementById(step.targetId) : null;
       if (target && target.getBoundingClientRect().width === 0) {
-        target = document.querySelector('.mobile-bottom-nav') || document.getElementById('tour-target-input-area');
+        target =
+          (step.mobileSelector && document.querySelector(step.mobileSelector)) ||
+          document.querySelector('.mobile-bottom-nav') ||
+          document.getElementById('tour-target-input-area');
       }
       if (!target) return;
 
@@ -1341,6 +1367,7 @@
       window.addEventListener('scroll', syncGeometry, true);
       window.addEventListener('resize', syncGeometry);
       goToStep(0);
+      tooltip.focus({ preventScroll: true });
     };
 
     prevBtn.addEventListener('click', () => goToStep(tourState.stepIndex - 1));
@@ -1371,6 +1398,7 @@
     initBreathingGuide();
     initReportSubmitter();
     initTracker();
+    startTrackerPolling();
     initChat();
     C.refreshIcons();
     loadServerConfig();

@@ -8,9 +8,13 @@
     activeTab: 'reports',
     filterStatus: '',
     filterRisk: '',
+    searchQuery: '',
     selectedTokenId: null,
     lastAnalytics: null,
+    lastAnalyticsSig: '',
     lastReports: [],
+    lastUrgentCount: null,
+    lastLoadedReportStatus: null,
     users: [],
     riskChart: null,
     categoryChart: null,
@@ -77,12 +81,13 @@
   }
 
   // ==================== CHARTS (3 RISK LEVELS + CATEGORIES) ====================
-  function renderCharts(analytics) {
+  function renderCharts(analytics, { forceRedraw = false } = {}) {
     state.lastAnalytics = analytics || null;
     const emptyEl = document.getElementById('analytics-empty-state');
     const chartsGrid = document.getElementById('analytics-charts-grid');
 
     if (!analytics || analytics.total === 0) {
+      state.lastAnalyticsSig = '';
       if (state.riskChart) {
         state.riskChart.destroy();
         state.riskChart = null;
@@ -102,6 +107,15 @@
     if (typeof window.Chart !== 'function') return;
 
     const isDark = document.documentElement.classList.contains('dark');
+    const nextSig = JSON.stringify({
+      isDark,
+      byRisk: analytics.byRisk || {},
+      byCategory: analytics.byCategory || [],
+    });
+    if (!forceRedraw && nextSig === state.lastAnalyticsSig && state.riskChart && state.categoryChart) {
+      return;
+    }
+    state.lastAnalyticsSig = nextSig;
     const textColor = isDark ? '#F1F5F9' : '#0F172A';
     const gridColor = isDark ? 'rgba(148, 163, 184, 0.16)' : 'rgba(15, 23, 42, 0.08)';
     const borderSurface = isDark ? '#1E293B' : '#FFFFFF';
@@ -180,6 +194,17 @@
         },
         plugins: { legend: { display: false } },
       },
+    });
+  }
+
+  function getFilteredReports() {
+    const q = String(state.searchQuery || '').trim().toLowerCase();
+    if (!q) return state.lastReports || [];
+    return (state.lastReports || []).filter((item) => {
+      const hay = `${item.tokenId || ''} ${item.category || ''} ${item.textContent || ''} ${
+        item.ocrText || ''
+      }`.toLowerCase();
+      return hay.includes(q);
     });
   }
 
@@ -293,6 +318,7 @@
         report.assignedCounselor ? ` · Phụ trách: ${report.assignedCounselor}` : ''
       }`;
       document.getElementById('cd-status-select').value = report.status;
+      state.lastLoadedReportStatus = report.status;
 
       document.getElementById('cd-reported-text').textContent =
         report.textContent || '(Học sinh chỉ gửi ảnh chụp màn hình)';
@@ -309,10 +335,12 @@
       const evWrap = document.getElementById('cd-evidence-wrap');
       const evImg = document.getElementById('cd-evidence-img');
       if (report.evidenceImage) {
-        evImg.src = report.evidenceImage;
+        if (evImg.getAttribute('src') !== report.evidenceImage) {
+          evImg.src = report.evidenceImage;
+        }
         evWrap.hidden = false;
       } else {
-        evImg.src = '';
+        if (evImg.getAttribute('src')) evImg.removeAttribute('src');
         evWrap.hidden = true;
       }
 
@@ -353,6 +381,13 @@
       const analytics = data.analytics;
       const reports = data.reports || data.tickets || [];
 
+      const prevUrgent = state.lastUrgentCount;
+      const nextUrgent = Number(analytics.urgentActiveCount || 0);
+      if (prevUrgent !== null && nextUrgent > prevUrgent) {
+        playUrgentAlertSound();
+      }
+      state.lastUrgentCount = nextUrgent;
+
       state.lastAnalytics = analytics;
       state.lastReports = reports;
 
@@ -364,7 +399,7 @@
 
       updateUrgentBanner(analytics.urgentActiveCount, reports);
       renderCharts(analytics);
-      renderTriageQueue(reports);
+      renderTriageQueue(getFilteredReports());
 
       if (state.selectedTokenId) {
         const stillExists = reports.some((r) => r.tokenId === state.selectedTokenId);
@@ -417,7 +452,12 @@
     };
     es.addEventListener('new_report', onChangeEvent);
     es.addEventListener('student_message', onChangeEvent);
+    es.addEventListener('counselor_message', onChangeEvent);
     es.addEventListener('status_changed', onChangeEvent);
+    es.addEventListener('account_revoked', () => {
+      handleLogout(false);
+      C.showToast('Phiên làm việc của bạn đã bị thu hồi.', 'error');
+    });
 
     es.onerror = () => {
       if (badge) badge.textContent = 'Đang kết nối lại Real-time...';
@@ -906,6 +946,11 @@
       });
     }
 
+    document.getElementById('triage-search-input')?.addEventListener('input', (e) => {
+      state.searchQuery = e.target.value || '';
+      renderTriageQueue(getFilteredReports());
+    });
+
     document.getElementById('btn-mobile-back-list')?.addEventListener('click', () => {
       document.querySelector('.triage-list-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
@@ -917,14 +962,17 @@
     const statusSelect = document.getElementById('cd-status-select');
     statusSelect.addEventListener('change', async () => {
       if (!state.selectedTokenId) return;
+      const previousStatus = state.lastLoadedReportStatus || 'pending';
       try {
         await C.apiFetch(`/api/counselor/reports/${encodeURIComponent(state.selectedTokenId)}/status`, {
           method: 'PATCH',
           body: JSON.stringify({ status: statusSelect.value }),
         });
+        state.lastLoadedReportStatus = statusSelect.value;
         C.showToast('Đã cập nhật trạng thái xử lý hồ sơ.', 'success');
         await refreshDashboard();
       } catch (err) {
+        statusSelect.value = previousStatus;
         C.showToast(err.message, 'error');
       }
     });
@@ -981,15 +1029,20 @@
             method: 'PATCH',
             body: JSON.stringify({ fullName, role }),
           });
+          document.getElementById('user-form-dialog').close();
           C.showToast('Đã cập nhật thông tin tài khoản.', 'success');
+          if (id === String(state.user?.id)) {
+            await restoreSession();
+            return;
+          }
         } else {
           await C.apiFetch('/api/admin/users', {
             method: 'POST',
             body: JSON.stringify({ username, fullName, password, role }),
           });
+          document.getElementById('user-form-dialog').close();
           C.showToast(`Đã tạo tài khoản @${username} thành công.`, 'success');
         }
-        document.getElementById('user-form-dialog').close();
         await loadUsersList();
       } catch (err) {
         C.setInlineAlert(errEl, err.message);
@@ -1025,7 +1078,7 @@
 
     C.onThemeChange(() => {
       if (state.lastAnalytics && state.user) {
-        renderCharts(state.lastAnalytics);
+        renderCharts(state.lastAnalytics, { forceRedraw: true });
       }
     });
   }
