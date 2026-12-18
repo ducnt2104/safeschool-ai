@@ -1,15 +1,21 @@
 /* SafeSchool AI Service Worker (Zero-Sensitive-Data Static & First-Aid Cache) */
 'use strict';
 
-const CACHE_VERSION = 'safeschool-static-v4';
+const CACHE_VERSION = 'safeschool-static-v8';
 const STATIC_SHELL_URLS = [
   '/',
   '/index.html',
   '/styles.css',
   '/tailwind.css',
+  '/theme-init.js',
   '/common.js',
+  '/qr-offline.js',
   '/student.js',
+  '/christmas.js',
+  '/bgm.js',
+  '/ocr-worker.js',
   '/manifest.json',
+  '/favicon.svg',
   '/logo.svg',
   '/icon-192.png',
   '/icon-512.png',
@@ -108,20 +114,22 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Tài nguyên tĩnh giao diện (CSS/JS/Icon)
+  // Tài nguyên tĩnh giao diện (CSS/JS/JSON/Icon): Cache-First theo versioned cache name (< 5ms, không bắn 304 ~480ms mỗi lần tải)
   event.respondWith(
-    caches.match(request).then((cached) => {
-      const fetchPromise = fetch(request)
-        .then((networkRes) => {
-          if (networkRes && networkRes.ok && networkRes.type === 'basic') {
-            const copy = networkRes.clone();
-            caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy)).catch(() => {});
-          }
-          return networkRes;
-        })
-        .catch(() => cached);
-
-      return cached || fetchPromise;
-    })
+    caches.open(CACHE_VERSION).then((cache) =>
+      cache.match(request, { ignoreSearch: true }).then((cached) => {
+        if (cached) {
+          return cached;
+        }
+        return fetch(request)
+          .then((networkRes) => {
+            if (networkRes && networkRes.ok && networkRes.type === 'basic') {
+              cache.put(request, networkRes.clone()).catch(() => {});
+            }
+            return networkRes;
+          })
+          .catch(() => cached || Response.error());
+      })
+    )
   );
 });

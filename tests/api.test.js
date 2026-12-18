@@ -1232,3 +1232,87 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   assert.equal(simR3.data.report.riskLevel, 3);
   assert.equal(ctx.capturedCalls.analyze.length, 7);
 });
+
+test('MongoDB URI normalizer fixes double/trailing slashes causing Invalid namespace errors without leaking credentials', async () => {
+  const mongoose = require('mongoose');
+  const { MongoClient } = mongoose.mongo;
+  const { connectMongoDatabase, normalizeMongoConnectionConfig } = require('../database');
+
+  // 1. Lỗi điển hình khi copy Atlas URI và thêm /safeschool_ai sau dấu "/" sẵn có -> //safeschool_ai
+  const doubleSlash = normalizeMongoConnectionConfig(
+    'mongodb+srv://user1:p%2Fss%40word@cluster0.example.mongodb.net//safeschool_ai?retryWrites=true&w=majority&appName=SafeSchoolAI'
+  );
+  assert.equal(doubleSlash.normalized, true);
+  assert.equal(
+    doubleSlash.uri,
+    'mongodb+srv://user1:p%2Fss%40word@cluster0.example.mongodb.net/safeschool_ai?retryWrites=true&w=majority&appName=SafeSchoolAI'
+  );
+  assert.equal(doubleSlash.dbName, 'safeschool_ai');
+
+  const client = new MongoClient(doubleSlash.uri);
+  assert.equal(client.options.dbName, 'safeschool_ai');
+  assert.equal(client.db().collection('reports').namespace, 'safeschool_ai.reports');
+  assert.equal(client.db().collection('messages').namespace, 'safeschool_ai.messages');
+
+  // 2. Nhiều dấu "/", dấu "/" cuối, %2F mã hóa, dấu nháy bao ngoài và tiền tố MONGODB_URI=
+  const encodedSlash = normalizeMongoConnectionConfig(
+    '"MONGODB_URI=mongodb+srv://u:p@cluster0.example.mongodb.net/%2F/safeschool_ai/?retryWrites=true"'
+  );
+  assert.equal(encodedSlash.normalized, true);
+  assert.equal(
+    encodedSlash.uri,
+    'mongodb+srv://u:p@cluster0.example.mongodb.net/safeschool_ai?retryWrites=true'
+  );
+  assert.equal(encodedSlash.dbName, 'safeschool_ai');
+
+  // 3. Multi-host replica set & URI chuẩn giữ nguyên trạng thái normalized=false
+  const replicaUri = normalizeMongoConnectionConfig(
+    'mongodb://u:p@h1:27017,h2:27017//safeschool_ai?replicaSet=rs0'
+  );
+  assert.equal(replicaUri.normalized, true);
+  assert.equal(replicaUri.uri, 'mongodb://u:p@h1:27017,h2:27017/safeschool_ai?replicaSet=rs0');
+
+  const validUri = normalizeMongoConnectionConfig(
+    'mongodb+srv://u:p@cluster0.example.mongodb.net/safeschool_ai?retryWrites=true'
+  );
+  assert.equal(validUri.normalized, false);
+  assert.equal(validUri.dbName, 'safeschool_ai');
+
+  // 4. URI chỉ có "//" trước query -> thu về "/"
+  const emptyDoubleSlash = normalizeMongoConnectionConfig(
+    'mongodb+srv://u:p@cluster0.example.mongodb.net//?retryWrites=true'
+  );
+  assert.equal(emptyDoubleSlash.normalized, true);
+  assert.equal(emptyDoubleSlash.uri, 'mongodb+srv://u:p@cluster0.example.mongodb.net/?retryWrites=true');
+  assert.equal(emptyDoubleSlash.dbName, undefined);
+
+  // 5. Hỗ trợ tùy chọn dbName / MONGODB_DB_NAME và từ chối tên DB không hợp lệ mà không làm lộ credentials
+  const withExplicitDb = normalizeMongoConnectionConfig(
+    'mongodb+srv://u:p@cluster0.example.mongodb.net/?retryWrites=true',
+    { dbName: '/safeschool_ai/' }
+  );
+  assert.equal(withExplicitDb.explicitDbName, 'safeschool_ai');
+  assert.equal(withExplicitDb.dbName, 'safeschool_ai');
+
+  assert.throws(
+    () => normalizeMongoConnectionConfig('https://secretuser:secretpass@example.com/safeschool_ai'),
+    (err) => {
+      assert.match(err.message, /mongodb:\/\//);
+      assert.equal(err.message.includes('secretpass'), false);
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    () =>
+      connectMongoDatabase(
+        'mongodb+srv://secretuser:secretpass@cluster0.example.mongodb.net/bad/db?retryWrites=true'
+      ),
+    (err) => {
+      assert.match(err.message, /bad\/db/);
+      assert.equal(err.message.includes('secretuser'), false);
+      assert.equal(err.message.includes('secretpass'), false);
+      return true;
+    }
+  );
+});

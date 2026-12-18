@@ -159,30 +159,208 @@ async function preprocessImageForOcr(imageBuffer) {
       ? nativeCore.runWithNativeConcurrency
       : (fn) => fn();
   return runBounded(async () => {
-    const meta = await sharp(imageBuffer, { failOn: 'none' }).rotate().metadata();
+    const base = sharp(imageBuffer, { failOn: 'none' }).rotate();
+    const [meta, rawStats] = await Promise.all([base.metadata(), base.stats()]);
+    let avgLuminance = 255;
+    if (rawStats.isOpaque === false) {
+      const flatGray = await sharp(imageBuffer, { failOn: 'none' })
+        .rotate()
+        .flatten({ background: '#ffffff' })
+        .grayscale()
+        .raw()
+        .toBuffer();
+      if (flatGray.length > 0) {
+        let sum = 0;
+        for (let i = 0; i < flatGray.length; i += 1) sum += flatGray[i];
+        avgLuminance = sum / flatGray.length;
+      }
+    } else {
+      const channels = rawStats.channels || [];
+      const rgbMeans = channels.slice(0, 3).map((c) => Number(c?.mean ?? 255));
+      if (rgbMeans.length > 0) {
+        avgLuminance = rgbMeans.reduce((sum, val) => sum + val, 0) / rgbMeans.length;
+      }
+    }
+    const darkModeInverted =
+      avgLuminance < 128 || (Number(rawStats.dominant?.r ?? 255) < 48 && avgLuminance < 148);
+
     const origWidth = Number(meta.width || 0);
-    const targetW =
-      origWidth > 0 && origWidth < 1200
-        ? Math.min(2200, origWidth * 2)
-        : Math.min(2200, origWidth || 1200);
-    const processedBuffer = await sharp(imageBuffer, { failOn: 'none' })
+    const origHeight = Number(meta.height || 0);
+    const maxOrig = Math.max(origWidth, origHeight, 1);
+    let targetW = origWidth;
+    if (origWidth > 0 && origWidth < 1200) {
+      const desiredScale = origWidth < 920 ? 2.4 : 2.1;
+      const scale = Math.min(desiredScale, 2600 / maxOrig);
+      targetW = Math.max(1, Math.round(origWidth * scale));
+    } else if (maxOrig > 2600 && origWidth > 0) {
+      targetW = Math.max(1, Math.round((origWidth * 2600) / maxOrig));
+    } else if (!origWidth) {
+      targetW = 1200;
+    }
+
+    let pipeline = sharp(imageBuffer, { failOn: 'none' })
       .rotate()
-      .flatten({ background: '#ffffff' })
-      .resize({ width: targetW, kernel: sharp.kernel.lanczos3 })
-      .grayscale()
-      .normalize()
+      .flatten({ background: darkModeInverted ? '#0f172a' : '#ffffff' });
+    if (targetW > 0 && targetW !== origWidth) {
+      pipeline = pipeline.resize({ width: targetW, kernel: sharp.kernel.lanczos3, withoutEnlargement: false });
+    }
+
+    const { data: rgbBuf, info } = await pipeline.removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    const gw = info.width;
+    const gh = info.height;
+    const n = gw * gh;
+    const gray = Buffer.alloc(n);
+    if (darkModeInverted) {
+      for (let i = 0; i < n; i += 1) {
+        const r = rgbBuf[i * 3];
+        const g = rgbBuf[i * 3 + 1];
+        const b = rgbBuf[i * 3 + 2];
+        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        const whiteScore = 0.3 * luma + 0.7 * Math.min(r, g, b);
+        gray[i] = Math.max(0, Math.min(255, Math.round(255 - whiteScore)));
+      }
+      const histStretch = new Uint32Array(256);
+      for (let i = 0; i < n; i += 1) histStretch[gray[i]] += 1;
+      const lowCut = Math.max(1, Math.min(250, Math.round(n * 0.0005)));
+      const highCut = Math.max(1, Math.ceil(n * 0.005));
+      let minV = 0;
+      let maxV = 255;
+      for (let v = 0, c = 0; v < 256; v += 1) {
+        c += histStretch[v];
+        if (c >= lowCut) {
+          minV = v;
+          break;
+        }
+      }
+      for (let v = 255, c = 0; v >= 0; v -= 1) {
+        c += histStretch[v];
+        if (c >= highCut) {
+          maxV = v;
+          break;
+        }
+      }
+      const span = maxV - minV;
+      if (span > 10) {
+        for (let i = 0; i < n; i += 1) {
+          gray[i] = Math.max(0, Math.min(255, Math.round(((gray[i] - minV) * 255) / span)));
+        }
+      }
+
+      const histMid = new Uint32Array(256);
+      let midCount = 0;
+      for (let i = 0; i < n; i += 1) {
+        const val = gray[i];
+        if (val >= 158 && val <= 248) {
+          histMid[val] += 1;
+          midCount += 1;
+        }
+      }
+      if (midCount >= Math.ceil(n * 0.025)) {
+        const targetP25 = Math.ceil(midCount * 0.25);
+        let acc = 0;
+        let p25 = 248;
+        for (let v = 158; v <= 248; v += 1) {
+          acc += histMid[v];
+          if (acc >= targetP25) {
+            p25 = v;
+            break;
+          }
+        }
+        const bgCut = Math.max(150, Math.min(238, p25 - 14));
+        for (let i = 0; i < n; i += 1) {
+          const val = gray[i];
+          gray[i] =
+            val >= bgCut
+              ? 255
+              : Math.max(0, Math.min(255, Math.round(Math.pow(val / bgCut, 1.22) * 244)));
+        }
+      }
+    } else {
+      for (let i = 0; i < n; i += 1) {
+        gray[i] = Math.max(
+          0,
+          Math.min(
+            255,
+            Math.round(0.299 * rgbBuf[i * 3] + 0.587 * rgbBuf[i * 3 + 1] + 0.114 * rgbBuf[i * 3 + 2])
+          )
+        );
+      }
+      const histLight = new Uint32Array(256);
+      for (let i = 0; i < n; i += 1) histLight[gray[i]] += 1;
+      const lowCutP1 = Math.max(1, Math.ceil(n * 0.01));
+      const lowCutSparse = Math.max(1, Math.min(250, Math.round(n * 0.0005)));
+      const highCut = Math.max(1, Math.ceil(n * 0.01));
+      let minV = 0;
+      let maxV = 255;
+      for (let v = 0, c = 0; v < 256; v += 1) {
+        c += histLight[v];
+        if (c >= lowCutP1) {
+          minV = v;
+          break;
+        }
+      }
+      if (minV > 75) {
+        for (let v = 0, c = 0; v < 256; v += 1) {
+          c += histLight[v];
+          if (c >= lowCutSparse) {
+            minV = v;
+            break;
+          }
+        }
+      }
+      for (let v = 255, c = 0; v >= 0; v -= 1) {
+        c += histLight[v];
+        if (c >= highCut) {
+          maxV = v;
+          break;
+        }
+      }
+      const span = maxV - minV;
+      if (span > 10) {
+        for (let i = 0; i < n; i += 1) {
+          gray[i] = Math.max(0, Math.min(255, Math.round(((gray[i] - minV) * 255) / span)));
+        }
+      }
+    }
+
+    const processedBuffer = await sharp(gray, { raw: { width: gw, height: gh, channels: 1 } })
       .extend({ top: 16, bottom: 16, left: 16, right: 16, background: '#ffffff' })
       .png({ compressionLevel: 6 })
       .toBuffer();
 
     return {
       buffer: processedBuffer,
-      darkModeInverted: false,
+      darkModeInverted,
       originalWidth: origWidth,
-      processedWidth: targetW,
+      processedWidth: gw || targetW,
       engine: 'sharp-fallback',
     };
   });
+}
+
+function computeOcrGarbageRatio(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) {
+    return { garbageRatio: 1, meaningfulLength: 0 };
+  }
+  const nonWs = trimmed.replace(/\s+/g, '');
+  if (!nonWs) {
+    return { garbageRatio: 1, meaningfulLength: 0 };
+  }
+  const meaningfulChars = (nonWs.match(/[\p{L}\p{N}]/gu) || []).length;
+  const normalPunctChars = (nonWs.match(/[.,!?;:'"()\-–…/]/g) || []).length;
+  const garbageChars = Math.max(0, nonWs.length - meaningfulChars - normalPunctChars);
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  const noisySingleTokens = tokens.filter(
+    (tok) => tok.length === 1 && !/^[\p{L}\p{N}]$/u.test(tok)
+  ).length;
+  const charRatio = garbageChars / nonWs.length;
+  const tokenRatio = tokens.length > 0 ? noisySingleTokens / tokens.length : 0;
+  const garbageRatio = Number(Math.min(1, Math.max(charRatio, tokenRatio)).toFixed(3));
+  return {
+    garbageRatio,
+    meaningfulLength: meaningfulChars,
+  };
 }
 
 const STATUS_BAR_CHROME_RE =
@@ -322,7 +500,15 @@ function createOcrService(options = {}) {
     slot.busy = false;
   }
 
-  async function recognizeWithWasmPool(pngBuffer) {
+  function scoreOcrCandidate(text, conf) {
+    const clean = String(text || '').trim();
+    if (!clean) return -1;
+    const stats = computeOcrGarbageRatio(clean);
+    const usefulChars = stats.meaningfulLength * Math.max(0.15, 1 - stats.garbageRatio);
+    return usefulChars + Math.min(95, Math.max(0, Number(conf || 0))) * 0.35;
+  }
+
+  async function recognizeWithWasmPool(pngBuffer, darkModeInverted = false) {
     const slot = await acquireWorkerSlot();
     try {
       await slot.worker.setParameters({
@@ -333,23 +519,49 @@ function createOcrService(options = {}) {
       const primary = await slot.worker.recognize(pngBuffer);
       let bestText = cleanOcrText(primary?.data?.text || '');
       let bestConf = Math.max(0, Math.min(100, Math.round(Number(primary?.data?.confidence || 0))));
+      let bestStats = computeOcrGarbageRatio(bestText);
+      let bestScore = scoreOcrCandidate(bestText, bestConf);
 
-      // Auto fallback sang PSM 3 (AUTO) nếu confidence < 60% hoặc rỗng
-      if (bestConf < 60 || bestText.length < 4) {
+      // Ảnh chat nhiều bong bóng trái/phải hoặc tối màu thường bị PSM.SINGLE_BLOCK bỏ sót bong bóng đối diện;
+      // tự động đối chiếu PSM.AUTO (và SPARSE_TEXT nếu vẫn ngắn/nhiều nhiễu) để giữ bản đọc đầy đủ nhất.
+      const lineCount = bestText ? bestText.split('\n').filter(Boolean).length : 0;
+      const shouldTryAuto =
+        bestConf < 82 ||
+        bestText.length < 36 ||
+        bestStats.garbageRatio > 0.18 ||
+        (darkModeInverted && lineCount <= 2);
+
+      if (shouldTryAuto) {
         await slot.worker.setParameters({
           tessedit_pageseg_mode: PSM.AUTO,
           user_defined_dpi: '300',
           preserve_interword_spaces: '1',
         });
-        const retry = await slot.worker.recognize(pngBuffer);
-        const retryText = cleanOcrText(retry?.data?.text || '');
-        const retryConf = Math.max(0, Math.min(100, Math.round(Number(retry?.data?.confidence || 0))));
-        if (
-          (retryText.length > bestText.length && retryConf >= bestConf - 5) ||
-          (retryConf > bestConf + 8 && retryText.length >= 4)
-        ) {
-          bestText = retryText;
-          bestConf = retryConf;
+        const retryAuto = await slot.worker.recognize(pngBuffer);
+        const autoText = cleanOcrText(retryAuto?.data?.text || '');
+        const autoConf = Math.max(0, Math.min(100, Math.round(Number(retryAuto?.data?.confidence || 0))));
+        const autoScore = scoreOcrCandidate(autoText, autoConf);
+        if (autoScore > bestScore + 1.5 && autoText.length >= 4) {
+          bestText = autoText;
+          bestConf = autoConf;
+          bestStats = computeOcrGarbageRatio(bestText);
+          bestScore = autoScore;
+        }
+      }
+
+      if (bestConf < 68 || bestText.length < 18 || bestStats.garbageRatio > 0.25) {
+        await slot.worker.setParameters({
+          tessedit_pageseg_mode: PSM.SPARSE_TEXT,
+          user_defined_dpi: '300',
+          preserve_interword_spaces: '1',
+        });
+        const retrySparse = await slot.worker.recognize(pngBuffer);
+        const sparseText = cleanOcrText(retrySparse?.data?.text || '');
+        const sparseConf = Math.max(0, Math.min(100, Math.round(Number(retrySparse?.data?.confidence || 0))));
+        const sparseScore = scoreOcrCandidate(sparseText, sparseConf);
+        if (sparseScore > bestScore + 2 && sparseText.length >= 4) {
+          bestText = sparseText;
+          bestConf = sparseConf;
         }
       }
 
@@ -359,19 +571,50 @@ function createOcrService(options = {}) {
     }
   }
 
-  async function recognizeWithNativeCli(pngBuffer) {
+  async function recognizeWithNativeCli(pngBuffer, darkModeInverted = false) {
+    const estimateCliConf = (text) => {
+      const clean = String(text || '').trim();
+      if (!clean) return 0;
+      const stats = computeOcrGarbageRatio(clean);
+      const base = clean.length >= 15 ? 88 : clean.length >= 6 ? 76 : 55;
+      return Math.max(10, Math.min(95, Math.round(base * Math.max(0.25, 1 - stats.garbageRatio * 0.9))));
+    };
+
     const rawPrimary = await runNativeTesseractCli(pngBuffer, { lang: 'vie', psm: 6 });
     let bestText = cleanOcrText(rawPrimary);
-    let estConf = bestText.length >= 6 ? 90 : bestText.length > 0 ? 60 : 0;
+    let estConf = estimateCliConf(bestText);
+    let bestScore = scoreOcrCandidate(bestText, estConf);
+    const primaryStats = computeOcrGarbageRatio(bestText);
+    const lineCount = bestText ? bestText.split('\n').filter(Boolean).length : 0;
 
-    if (bestText.length < 4) {
+    if (
+      bestText.length < 36 ||
+      primaryStats.garbageRatio > 0.18 ||
+      estConf < 80 ||
+      (darkModeInverted && lineCount <= 2)
+    ) {
       const rawRetry = await runNativeTesseractCli(pngBuffer, { lang: 'vie', psm: 3 });
       const retryText = cleanOcrText(rawRetry);
-      if (retryText.length > bestText.length) {
+      const retryConf = estimateCliConf(retryText);
+      const retryScore = scoreOcrCandidate(retryText, retryConf);
+      if (retryScore > bestScore + 1.5 && retryText.length >= 4) {
         bestText = retryText;
-        estConf = bestText.length >= 6 ? 88 : 65;
+        estConf = retryConf;
+        bestScore = retryScore;
       }
     }
+
+    const midStats = computeOcrGarbageRatio(bestText);
+    if (bestText.length < 18 || midStats.garbageRatio > 0.25 || estConf < 68) {
+      const rawSparse = await runNativeTesseractCli(pngBuffer, { lang: 'vie', psm: 11 });
+      const sparseText = cleanOcrText(rawSparse);
+      const sparseConf = estimateCliConf(sparseText);
+      if (scoreOcrCandidate(sparseText, sparseConf) > bestScore + 2 && sparseText.length >= 4) {
+        bestText = sparseText;
+        estConf = sparseConf;
+      }
+    }
+
     return { text: bestText, confidence: estConf, backend: 'tesseract-native-cli' };
   }
 
@@ -401,22 +644,31 @@ function createOcrService(options = {}) {
         ? nativeCore.runWithNativeConcurrency
         : (fn) => fn();
 
+    const darkModeInverted = Boolean(preprocessed.darkModeInverted);
     const rec = await runBounded(async () => {
       if (useNativeCli) {
         try {
-          return await recognizeWithNativeCli(preprocessed.buffer);
+          return await recognizeWithNativeCli(preprocessed.buffer, darkModeInverted);
         } catch {
-          return recognizeWithWasmPool(preprocessed.buffer);
+          return recognizeWithWasmPool(preprocessed.buffer, darkModeInverted);
         }
       }
-      return recognizeWithWasmPool(preprocessed.buffer);
+      return recognizeWithWasmPool(preprocessed.buffer, darkModeInverted);
     });
 
     const totalMs = Math.max(1, Date.now() - startedAt);
+    const qualityStats = computeOcrGarbageRatio(rec.text);
+    const lowQuality =
+      String(rec.text || '').trim().length < 15 ||
+      Number(rec.confidence || 0) < 75 ||
+      qualityStats.garbageRatio > 0.3;
     return {
       text: rec.text,
       confidence: rec.confidence,
       ocrConfidence: rec.confidence,
+      garbageRatio: qualityStats.garbageRatio,
+      meaningfulLength: qualityStats.meaningfulLength,
+      lowQuality,
       durationMs: totalMs,
       ocrDurationMs: totalMs,
       darkModeInverted: Boolean(preprocessed.darkModeInverted),
@@ -474,5 +726,6 @@ module.exports = {
   ensureLocalTrainedData,
   preprocessImageForOcr,
   cleanOcrText,
+  computeOcrGarbageRatio,
   createOcrService,
 };

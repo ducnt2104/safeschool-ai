@@ -9,6 +9,7 @@
   <title>SafeSchool AI — Cổng Tổ Tư vấn &amp; Quản trị RBAC</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="shortcut icon" href="/favicon.svg">
+  <meta name="theme-color" content="#15803d">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
@@ -27,15 +28,16 @@
       <div class="brand-group">
         <div class="brand-mark brand-mark-svg" aria-hidden="true">
           <img src="/logo.svg" alt="" width="40" height="40">
+          <span class="noel-ornament-badge" aria-hidden="true">🎄</span>
         </div>
         <div class="brand-text">
-          <span class="brand-title">SafeSchool AI · Tổ Tư vấn</span>
+          <span class="brand-title">SafeSchool AI<span class="hide-on-mobile"> · Tổ Tư vấn</span></span>
           <span class="brand-subtitle">Cổng Điều phối Tâm lý &amp; Quản trị RBAC · THPT Tôn Đức Thắng</span>
         </div>
       </div>
 
       <nav class="header-actions" aria-label="Điều hướng quản trị">
-        <span id="admin-user-pill" class="user-role-pill" hidden>
+        <span id="admin-user-pill" class="user-role-pill hide-on-mobile" hidden>
           <i data-lucide="user-check" aria-hidden="true"></i>
           <span id="admin-user-display"></span>
         </span>
@@ -47,20 +49,32 @@
 
         <a href="/" class="portal-link-btn" title="Quay về Cổng Học sinh Ẩn danh">
           <i data-lucide="shield-check" aria-hidden="true"></i>
-          <span>Cổng Học sinh</span>
+          <span class="hide-on-xs">Cổng Học sinh</span>
         </a>
 
         <button
           type="button"
-          id="btn-theme-toggle"
-          class="theme-toggle-btn"
+          id="btn-bgm-quick"
+          class="bgm-quick-btn"
+          hidden
           aria-pressed="false"
-          aria-label="Chuyển sang chế độ Tối"
-          title="Chuyển đổi Giao diện Sáng / Tối"
+          aria-label="Bật hoặc tắt nhanh nhạc nền"
+          title="Tắt / Bật nhanh nhạc nền thư giãn"
         >
-          <i data-lucide="moon" class="theme-icon-to-dark" aria-hidden="true"></i>
-          <i data-lucide="sun" class="theme-icon-to-light" aria-hidden="true"></i>
-          <span class="theme-btn-label" id="theme-toggle-label">Tối</span>
+          <i data-lucide="volume-2" aria-hidden="true"></i>
+        </button>
+
+        <button
+          type="button"
+          id="btn-settings-open"
+          class="settings-trigger-btn"
+          aria-haspopup="dialog"
+          aria-controls="settings-dialog"
+          aria-label="Mở Cài đặt giao diện và nhạc nền"
+          title="Cài đặt Giao diện, Màu sắc, Tuyết rơi & Nhạc nền"
+        >
+          <i data-lucide="settings" aria-hidden="true"></i>
+          <span class="settings-btn-label">Cài đặt</span>
         </button>
       </nav>
     </div>
@@ -863,6 +877,100 @@
           <button type="submit" id="btn-fcp-submit" class="btn btn-primary">Lưu mật khẩu mới</button>
         </div>
       </form>
+    </div>
+  </dialog>
+
+  <!-- Modal Cài đặt Giao diện, Màu sắc & Nhạc nền -->
+  <dialog id="settings-dialog" class="modal-dialog modal-settings" closedby="any" aria-labelledby="settings-dialog-title">
+    <div class="dialog-header">
+      <h2 id="settings-dialog-title"><i data-lucide="sliders-horizontal" aria-hidden="true"></i> Cài đặt Giao diện &amp; Âm thanh</h2>
+      <button type="button" class="dialog-close-btn" command="close" commandfor="settings-dialog" aria-label="Đóng cài đặt">
+        <i data-lucide="x" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="dialog-body settings-body">
+      <section class="settings-section" aria-labelledby="settings-color-heading">
+        <h3 id="settings-color-heading">Chế độ màu</h3>
+        <div class="settings-segmented" role="group" aria-label="Chọn chế độ màu">
+          <button type="button" class="settings-seg-btn" data-setting-color-mode="dark" aria-pressed="false">🌙 Tối</button>
+          <button type="button" class="settings-seg-btn" data-setting-color-mode="light" aria-pressed="false">☀️ Sáng</button>
+          <button type="button" class="settings-seg-btn" data-setting-color-mode="system" aria-pressed="true">🖥️ Theo thiết bị</button>
+        </div>
+      </section>
+
+      <section class="settings-section" aria-labelledby="settings-theme-heading">
+        <h3 id="settings-theme-heading">Bộ giao diện</h3>
+        <div class="settings-theme-grid">
+          <button type="button" class="settings-theme-card is-active" data-setting-theme="christmas" aria-pressed="true">
+            <span class="theme-card-emoji" aria-hidden="true">🎄</span>
+            <span class="theme-card-meta">
+              <strong>Giáng sinh</strong>
+              <small>Ấm áp · Mặc định</small>
+            </span>
+          </button>
+          <button type="button" class="settings-theme-card" data-setting-theme="default" aria-pressed="false">
+            <span class="theme-card-emoji" aria-hidden="true">🛡️</span>
+            <span class="theme-card-meta">
+              <strong>Lá chắn Số</strong>
+              <small>Xanh ngọc chuẩn</small>
+            </span>
+          </button>
+          <button type="button" class="settings-theme-card" data-setting-theme="calm" aria-pressed="false">
+            <span class="theme-card-emoji" aria-hidden="true">🌿</span>
+            <span class="theme-card-meta">
+              <strong>Dịu mắt</strong>
+              <small>Giảm căng thẳng</small>
+            </span>
+          </button>
+          <button type="button" class="settings-theme-card" data-setting-theme="midnight" aria-pressed="false">
+            <span class="theme-card-emoji" aria-hidden="true">🌌</span>
+            <span class="theme-card-meta">
+              <strong>Tối giản</strong>
+              <small>Tiết kiệm pin</small>
+            </span>
+          </button>
+        </div>
+
+        <label class="settings-switch-row" for="setting-snow-toggle">
+          <span>
+            <strong>Hiệu ứng tuyết rơi nhẹ</strong>
+            <small id="setting-snow-hint" class="field-hint">Tối ưu 60FPS nhẹ pin (tự tạm dừng khi ẩn tab).</small>
+          </span>
+          <input type="checkbox" id="setting-snow-toggle" class="settings-toggle-input" checked>
+        </label>
+      </section>
+
+      <section class="settings-section" aria-labelledby="settings-bgm-heading">
+        <div class="settings-bgm-head">
+          <h3 id="settings-bgm-heading">Nhạc nền thư giãn</h3>
+          <label class="settings-switch-inline" for="setting-bgm-toggle">
+            <input type="checkbox" id="setting-bgm-toggle" class="settings-toggle-input">
+            <span>Bật nhạc</span>
+          </label>
+        </div>
+        <div class="settings-track-list" role="radiogroup" aria-label="Chọn giai điệu nhạc nền">
+          <label class="settings-track-pill">
+            <input type="radio" name="setting_bgm_track" value="christmas" checked>
+            <span>🎄 Nhạc Giáng sinh nhẹ</span>
+          </label>
+          <label class="settings-track-pill">
+            <input type="radio" name="setting_bgm_track" value="piano">
+            <span>🎹 Piano Thư giãn</span>
+          </label>
+          <label class="settings-track-pill">
+            <input type="radio" name="setting_bgm_track" value="lofi_rain">
+            <span>🌧️ Tiếng mưa Lo-fi</span>
+          </label>
+        </div>
+        <div class="settings-volume-row">
+          <label for="setting-bgm-volume">Âm lượng: <strong id="setting-bgm-volume-label" class="tabular-nums">25%</strong></label>
+          <input type="range" id="setting-bgm-volume" min="0" max="100" step="1" value="25">
+        </div>
+      </section>
+
+      <div class="settings-footer-row">
+        <button type="button" class="btn btn-primary btn-sm" command="close" commandfor="settings-dialog">Xong</button>
+      </div>
     </div>
   </dialog>
 

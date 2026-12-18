@@ -60,6 +60,13 @@
   }
 
   function triggerPanicExit() {
+    C.stopAllAmbientEffects?.();
+    if (window.SafeSchoolBGM && typeof window.SafeSchoolBGM.stop === 'function') {
+      window.SafeSchoolBGM.stop();
+    }
+    if (window.SafeSchoolSnow && typeof window.SafeSchoolSnow.stop === 'function') {
+      window.SafeSchoolSnow.stop();
+    }
     if (state.analyzeAbortController) {
       state.analyzeAbortController.abort();
       state.analyzeAbortController = null;
@@ -194,95 +201,179 @@
     }
   }
 
-  // ==================== IMAGE UPLOAD & CLIENT CANVAS OPTIMIZATION ====================
-  function optimizeImageFile(file) {
-    return new Promise((resolve, reject) => {
-      const startedAt = performance.now();
-      const allowed = ['image/png', 'image/jpeg', 'image/webp'];
-      if (!allowed.includes(file.type)) {
-        reject(new Error('Định dạng ảnh không hợp lệ. Chỉ chấp nhận ảnh chụp màn hình PNG, JPG hoặc WebP.'));
-        return;
-      }
-      if (file.size > 8 * 1024 * 1024) {
-        reject(new Error('Ảnh vượt quá kích thước tối đa 8MB.'));
-        return;
-      }
+  // ==================== IMAGE UPLOAD & WEB WORKER OPTIMIZATION ====================
+  let ocrPrepWorker = null;
+  let ocrPrepSeq = 0;
 
+  function runOcrPrepInWorker(file) {
+    return new Promise((resolve) => {
+      if (typeof Worker !== 'function') {
+        resolve({ fallback: true });
+        return;
+      }
+      try {
+        if (!ocrPrepWorker) {
+          ocrPrepWorker = new Worker('/ocr-worker.js');
+        }
+        const id = ++ocrPrepSeq;
+        const timer = window.setTimeout(() => resolve({ fallback: true }), 4500);
+        const onMessage = (ev) => {
+          if (!ev.data || ev.data.id !== id) return;
+          window.clearTimeout(timer);
+          ocrPrepWorker?.removeEventListener('message', onMessage);
+          ocrPrepWorker?.removeEventListener('error', onError);
+          resolve(ev.data);
+        };
+        const onError = () => {
+          window.clearTimeout(timer);
+          ocrPrepWorker?.removeEventListener('message', onMessage);
+          ocrPrepWorker?.removeEventListener('error', onError);
+          resolve({ fallback: true });
+        };
+        ocrPrepWorker.addEventListener('message', onMessage);
+        ocrPrepWorker.addEventListener('error', onError);
+
+        file
+          .arrayBuffer()
+          .then((buf) => {
+            ocrPrepWorker.postMessage(
+              { id, buffer: buf, mimeType: file.type, maxWidth: 1280, maxHeight: 3600, quality: 0.82 },
+              [buf]
+            );
+          })
+          .catch(() => {
+            window.clearTimeout(timer);
+            resolve({ fallback: true });
+          });
+      } catch {
+        resolve({ fallback: true });
+      }
+    });
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onerror = () => reject(new Error('Không thể đọc file ảnh.'));
-      reader.onload = () => {
-        const rawDataUrl = String(reader.result || '');
-        const img = new Image();
-        img.onerror = () => {
+      reader.onerror = () => reject(new Error('Không thể đọc dữ liệu ảnh.'));
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function optimizeImageFile(file) {
+    const startedAt = performance.now();
+    const allowed = ['image/png', 'image/jpeg', 'image/webp'];
+    if (!allowed.includes(file.type)) {
+      throw new Error(
+        'Định dạng ảnh không hợp lệ. Chỉ chấp nhận ảnh chụp màn hình PNG, JPG hoặc WebP.'
+      );
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      throw new Error('Ảnh vượt quá kích thước tối đa 8MB.');
+    }
+
+    const workerRes = await runOcrPrepInWorker(file);
+    if (workerRes && !workerRes.fallback) {
+      if (workerRes.keepOriginal) {
+        const rawDataUrl = await blobToDataUrl(file);
+        return {
+          dataUrl: rawDataUrl,
+          originalBytes: file.size,
+          optimizedBytes: file.size,
+          width: workerRes.width || 0,
+          height: workerRes.height || 0,
+          isDarkModeHint: Boolean(workerRes.isDarkModeHint),
+          durationMs: Math.max(1, Math.round(performance.now() - startedAt)),
+        };
+      }
+      if (workerRes.buffer) {
+        const outBlob = new Blob([workerRes.buffer], { type: workerRes.mimeType || 'image/webp' });
+        const outDataUrl = await blobToDataUrl(outBlob);
+        return {
+          dataUrl: outDataUrl,
+          originalBytes: file.size,
+          optimizedBytes: workerRes.optimizedBytes || outBlob.size,
+          width: workerRes.width || 0,
+          height: workerRes.height || 0,
+          isDarkModeHint: Boolean(workerRes.isDarkModeHint),
+          durationMs: Math.max(1, Math.round(performance.now() - startedAt)),
+        };
+      }
+    }
+
+    const rawDataUrl = await blobToDataUrl(file);
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onerror = () => {
+        resolve({
+          dataUrl: rawDataUrl,
+          originalBytes: file.size,
+          optimizedBytes: Math.round(rawDataUrl.length * 0.75),
+          width: 0,
+          height: 0,
+          isDarkModeHint: false,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+      };
+      img.onload = () => {
+        const maxWidth = 1280;
+        const maxHeight = 3600;
+        let { naturalWidth: width, naturalHeight: height } = img;
+        if (!width || !height) {
+          width = img.width || maxWidth;
+          height = img.height || maxWidth;
+        }
+
+        const needsResize = width > maxWidth || height > maxHeight;
+        if (file.size <= 350 * 1024 && !needsResize) {
           resolve({
             dataUrl: rawDataUrl,
             originalBytes: file.size,
-            optimizedBytes: Math.round(rawDataUrl.length * 0.75),
-            width: 0,
-            height: 0,
-            durationMs: Math.round(performance.now() - startedAt),
-          });
-        };
-        img.onload = () => {
-          const maxDim = 2000;
-          let { naturalWidth: width, naturalHeight: height } = img;
-          if (!width || !height) {
-            width = img.width || maxDim;
-            height = img.height || maxDim;
-          }
-
-          // Giữ nguyên ảnh chụp màn hình <= 450KB và <= 2000px để OCR giữ sắc nét 100% dấu tiếng Việt
-          if (file.size <= 450 * 1024 && Math.max(width, height) <= maxDim) {
-            resolve({
-              dataUrl: rawDataUrl,
-              originalBytes: file.size,
-              optimizedBytes: file.size,
-              width,
-              height,
-              durationMs: Math.round(performance.now() - startedAt),
-            });
-            return;
-          }
-
-          if (width > maxDim || height > maxDim) {
-            const ratio = Math.min(maxDim / width, maxDim / height);
-            width = Math.max(1, Math.round(width * ratio));
-            height = Math.max(1, Math.round(height * ratio));
-          }
-
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, width, height);
-          ctx.drawImage(img, 0, 0, width, height);
-
-          let outUrl = canvas.toDataURL('image/webp', 0.9);
-          if (!outUrl.startsWith('data:image/webp')) {
-            outUrl = canvas.toDataURL('image/jpeg', 0.9);
-          }
-
-          const optimizedBytes = Math.round((outUrl.length - outUrl.indexOf(',') - 1) * 0.75);
-          const finalUrl =
-            optimizedBytes >= file.size &&
-            Math.max(img.naturalWidth || width, img.naturalHeight || height) <= maxDim
-              ? rawDataUrl
-              : outUrl;
-          const finalBytes = finalUrl === rawDataUrl ? file.size : optimizedBytes;
-
-          resolve({
-            dataUrl: finalUrl,
-            originalBytes: file.size,
-            optimizedBytes: finalBytes,
+            optimizedBytes: file.size,
             width,
             height,
-            durationMs: Math.max(1, Math.round(performance.now() - startedAt)),
+            isDarkModeHint: false,
+            durationMs: Math.round(performance.now() - startedAt),
           });
-        };
-        img.src = rawDataUrl;
+          return;
+        }
+
+        if (needsResize) {
+          const ratioW = width > maxWidth ? maxWidth / width : 1;
+          const ratioH = height > maxHeight ? maxHeight / height : 1;
+          const ratio = Math.min(ratioW, ratioH);
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+
+        let outUrl = canvas.toDataURL('image/webp', 0.82);
+        if (!outUrl.startsWith('data:image/webp')) {
+          outUrl = canvas.toDataURL('image/jpeg', 0.82);
+        }
+
+        const optimizedBytes = Math.round((outUrl.length - outUrl.indexOf(',') - 1) * 0.75);
+        const finalUrl = optimizedBytes >= file.size && !needsResize ? rawDataUrl : outUrl;
+        const finalBytes = finalUrl === rawDataUrl ? file.size : optimizedBytes;
+
+        resolve({
+          dataUrl: finalUrl,
+          originalBytes: file.size,
+          optimizedBytes: finalBytes,
+          width,
+          height,
+          isDarkModeHint: false,
+          durationMs: Math.max(1, Math.round(performance.now() - startedAt)),
+        });
       };
-      reader.readAsDataURL(file);
+      img.src = rawDataUrl;
     });
   }
 
@@ -305,12 +396,13 @@
               )
             : 0;
         const dims = optimized.width && optimized.height ? `${optimized.width}×${optimized.height} · ` : '';
+        const darkHint = optimized.isDarkModeHint ? ' · Nền tối (tự đảo màu OCR)' : '';
         compressMetaEl.textContent =
           savedPct > 0
             ? `${dims}${C.formatByteSize(optimized.originalBytes)} → ${C.formatByteSize(
                 optimized.optimizedBytes
-              )} (-${savedPct}%)`
-            : `${dims}${C.formatByteSize(optimized.optimizedBytes)} · Sẵn sàng`;
+              )} (-${savedPct}%)${darkHint}`
+            : `${dims}${C.formatByteSize(optimized.optimizedBytes)} · Sẵn sàng${darkHint}`;
         compressMetaEl.hidden = false;
       }
       document.getElementById('dropzone-empty').hidden = true;
@@ -434,9 +526,6 @@
     toggleBtn.addEventListener('click', () => {
       if (state.breathingTimerId) {
         stopBreathingGuide(true);
-    if (typeof stopCalmBreathing === 'function') {
-      stopCalmBreathing(true);
-    }
         return;
       }
 
@@ -764,14 +853,31 @@
     crisisEl.hidden = !isUrgent;
     document.getElementById('breathing-widget')?.classList.toggle('is-urgent', isUrgent);
 
-    if (ocrBlock && ocrText && ocrText.trim()) {
-      ocrTextEl.textContent = ocrText;
+    const hasImagePreview = Boolean(state.currentImageDataUrl) || Boolean(ocrText && ocrText.trim());
+    const editInputEl = document.getElementById('ocr-quick-edit-input');
+    const editWrapEl = document.getElementById('ocr-quick-edit-wrap');
+    if (editWrapEl) editWrapEl.hidden = true;
+    if (editInputEl) editInputEl.value = (ocrText || '').trim();
+
+    if (ocrBlock && hasImagePreview) {
+      ocrTextEl.textContent =
+        ocrText && ocrText.trim()
+          ? ocrText
+          : 'Chưa đọc được chữ rõ từ ảnh. Bạn có thể nhấn nút bên dưới để tự gõ/sửa chữ và phân tích lại.';
       if (ocrMetaEl) {
-        ocrMetaEl.textContent = ocrMeta?.fromCache
-          ? 'Lấy từ bộ nhớ OCR đã xử lý trước đó.'
-          : `Local OCR (vie+eng) · Độ rõ chữ ${ocrMeta?.confidence || 0}% · ${ocrMeta?.durationMs || 0}ms${
-              ocrMeta?.darkModeInverted ? ' · Tự động đảo nền tối' : ''
-            }`;
+        if (ocrMeta?.fromEdit) {
+          ocrMetaEl.textContent = 'Văn bản đã được bạn chỉnh sửa để phân tích lại.';
+        } else if (ocrMeta?.visionFallbackUsed) {
+          ocrMetaEl.textContent = `AI Vision + Local OCR · Độ rõ OCR cục bộ ${
+            ocrMeta?.confidence || 0
+          }%${ocrMeta?.darkModeInverted ? ' · Tự động đảo nền tối' : ''}`;
+        } else if (ocrMeta?.fromCache) {
+          ocrMetaEl.textContent = 'Lấy từ bộ nhớ OCR đã xử lý trước đó.';
+        } else {
+          ocrMetaEl.textContent = `Local OCR (vie+eng) · Độ rõ chữ ${ocrMeta?.confidence || 0}% · ${
+            ocrMeta?.durationMs || 0
+          }ms${ocrMeta?.darkModeInverted ? ' · Tự động đảo nền tối' : ''}`;
+        }
       }
       ocrBlock.hidden = false;
     } else if (ocrBlock) {
@@ -1023,9 +1129,6 @@
       const abortCtrl = new AbortController();
       state.analyzeAbortController = abortCtrl;
       stopBreathingGuide(true);
-    if (typeof stopCalmBreathing === 'function') {
-      stopCalmBreathing(true);
-    }
 
       // 0ms Instant First-Aid ngay lập tức trong lúc chờ OCR + AI
       const instant = C.computeInstantFirstAidClient(`${text}\n${studentNote}`);
@@ -1145,9 +1248,6 @@
         state.analyzeAbortController = null;
       }
       stopBreathingGuide(true);
-    if (typeof stopCalmBreathing === 'function') {
-      stopCalmBreathing(true);
-    }
       textInput.value = '';
       noteInput.value = '';
       if (pinInput) pinInput.value = '';
@@ -1182,6 +1282,113 @@
     document.getElementById('btn-download-receipt')?.addEventListener('click', () => {
       const code = document.getElementById('receipt-code').textContent.trim();
       downloadTicketReceiptCard(code, state.lastAnalysis?.risk_level);
+    });
+
+    const toggleOcrEditBtn = document.getElementById('btn-toggle-ocr-edit');
+    const ocrEditWrap = document.getElementById('ocr-quick-edit-wrap');
+    const ocrEditInput = document.getElementById('ocr-quick-edit-input');
+    const reanalyzeOcrBtn = document.getElementById('btn-reanalyze-edited-ocr');
+
+    toggleOcrEditBtn?.addEventListener('click', () => {
+      if (!ocrEditWrap) return;
+      ocrEditWrap.hidden = !ocrEditWrap.hidden;
+      if (!ocrEditWrap.hidden) {
+        ocrEditInput?.focus();
+      }
+    });
+
+    reanalyzeOcrBtn?.addEventListener('click', async () => {
+      const OCR_EDIT_MARKER = '[Nội dung ảnh đã chỉnh sửa]:';
+      const stripEditedMarker = (value) =>
+        String(value || '')
+          .replace(/\[Nội dung ảnh đã chỉnh sửa\]:[\s\S]*$/u, '')
+          .trim();
+
+      const editedText = ocrEditInput ? ocrEditInput.value.trim() : '';
+      if (!editedText) {
+        const emptyMsg = 'Vui lòng nhập nội dung chữ từ ảnh để phân tích lại.';
+        C.setInlineAlert(errorEl, emptyMsg);
+        C.showToast(emptyMsg, 'error');
+        return;
+      }
+      const reportTextEl = document.getElementById('report-text');
+      const studentNoteEl = document.getElementById('student-note');
+      const rawReportText = stripEditedMarker(reportTextEl?.value);
+      const rawNote = stripEditedMarker(studentNoteEl?.value);
+      const combinedForPreview = [rawReportText, rawNote, editedText].filter(Boolean).join('\n\n');
+
+      if (combinedForPreview.length > 6000) {
+        const tooLongMsg =
+          'Tổng nội dung để phân tích lại vượt quá giới hạn 6.000 ký tự. Vui lòng rút gọn bớt văn bản.';
+        C.setInlineAlert(errorEl, tooLongMsg);
+        C.showToast(tooLongMsg, 'error');
+        return;
+      }
+
+      C.setInlineAlert(errorEl, '');
+      reanalyzeOcrBtn.disabled = true;
+      loadingEl.hidden = false;
+      updateAnalyzeStage('scanning', 'Đang phân tích lại theo văn bản bạn vừa chỉnh sửa...', 58);
+
+      let reanalyzedPayload = null;
+      let errMsg = null;
+      try {
+        await C.streamSseRequest(
+          '/api/analyze/stream',
+          { text: combinedForPreview },
+          (eventName, payload) => {
+            if (eventName === 'stage' && payload) {
+              updateAnalyzeStage(payload.step, payload.label, payload.percent);
+            } else if (eventName === 'partial' && payload?.fields) {
+              renderPartialAnalysis(payload.fields);
+            } else if (eventName === 'done' && payload?.analysis) {
+              reanalyzedPayload = payload;
+            } else if (eventName === 'error' && payload) {
+              errMsg = payload.error || 'Không thể phân tích lại lúc này.';
+            }
+          }
+        );
+        if (errMsg) throw new Error(errMsg);
+        if (reanalyzedPayload?.analysis) {
+          const editedBlock = `${OCR_EDIT_MARKER} ${editedText}`;
+          const candidateNote = [rawNote, editedBlock].filter(Boolean).join('\n\n');
+          const candidateReportText = [rawReportText, editedBlock].filter(Boolean).join('\n\n');
+          let copiedTargetLabel = '';
+
+          if (studentNoteEl && candidateNote.length <= 2000) {
+            studentNoteEl.value = candidateNote;
+            if (reportTextEl && reportTextEl.value !== rawReportText) {
+              reportTextEl.value = rawReportText;
+            }
+            copiedTargetLabel = 'Ghi chú';
+          } else if (reportTextEl && candidateReportText.length <= 6000) {
+            if (studentNoteEl) studentNoteEl.value = rawNote;
+            reportTextEl.value = candidateReportText;
+            copiedTargetLabel = 'Nội dung báo cáo';
+          } else {
+            if (studentNoteEl) studentNoteEl.value = rawNote;
+            if (reportTextEl) reportTextEl.value = rawReportText;
+          }
+
+          reanalyzedPayload.ocrText = editedText;
+          reanalyzedPayload.ocrMeta = { fromEdit: true };
+          reanalyzedPayload.report = state.lastReport;
+          reanalyzedPayload.tokenId = state.lastCreatedToken;
+          renderReportOutcome(reanalyzedPayload);
+          const msg = state.lastCreatedToken
+            ? copiedTargetLabel
+              ? `Đã phân tích lại bản xem trước & chép chữ đã sửa vào ${copiedTargetLabel}. Nếu cần gửi hồ sơ mới theo nội dung này, hãy bấm "Gửi báo cáo ẩn danh & Sơ cứu ngay".`
+              : 'Đã cập nhật bản xem trước theo văn bản vừa sửa. Hãy rút gọn bớt nội dung trước khi bấm "Gửi báo cáo ẩn danh & Sơ cứu ngay".'
+            : 'Đã cập nhật phân tích theo văn bản OCR bạn vừa chỉnh.';
+          C.showToast(msg, 'success');
+        }
+      } catch (err) {
+        C.setInlineAlert(errorEl, err.message);
+        C.showToast(err.message, 'error');
+      } finally {
+        reanalyzeOcrBtn.disabled = false;
+        loadingEl.hidden = true;
+      }
     });
 
     document.getElementById('btn-goto-tracker').addEventListener('click', () => {

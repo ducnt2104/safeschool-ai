@@ -722,25 +722,147 @@ function computeExpandedAnalyticsFromDocs(reportDocs, totalMessages, nowDate = n
   };
 }
 
-async function connectMongoDatabase(mongoUri, options = {}) {
-  const uri = String(mongoUri || process.env.MONGODB_URI || '').trim();
-  if (!uri) {
+const INVALID_MONGO_DB_NAME_REGEX = /[/\\. "$*<>:|?\0]/;
+
+function stripWrappingQuotes(value) {
+  let out = String(value || '').trim();
+  while (
+    out.length >= 2 &&
+    ((out.startsWith('"') && out.endsWith('"')) || (out.startsWith("'") && out.endsWith("'")))
+  ) {
+    out = out.slice(1, -1).trim();
+  }
+  return out;
+}
+
+function sanitizeMongoDbName(rawDbName, sourceLabel = 'database') {
+  const raw = stripWrappingQuotes(rawDbName);
+  if (!raw) return '';
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    // Giữ nguyên chuỗi gốc để bước kiểm tra ký tự báo lỗi rõ ràng
+  }
+  const cleaned = decoded.replace(/^[\s/]+|[\s/]+$/g, '');
+  if (!cleaned) return '';
+  if (INVALID_MONGO_DB_NAME_REGEX.test(cleaned) || Buffer.byteLength(cleaned, 'utf8') >= 64) {
+    throw new Error(
+      `[MongoDB] Tên ${sourceLabel} không hợp lệ ("${cleaned}"). Tên database MongoDB phải dưới 64 bytes và không chứa khoảng trắng hay ký tự / \\ . " $ * < > : | ?.`
+    );
+  }
+  return cleaned;
+}
+
+/**
+ * Chuẩn hóa MONGODB_URI trước khi kết nối Mongoose/MongoClient.
+ * Xử lý triệt để lỗi phổ biến khi cấu hình Render/Atlas bị dư dấu "/" (vd: .mongodb.net//safeschool_ai),
+ * dấu "/" cuối tên DB, %2F ở đầu/cuối, hoặc bọc dấu nháy / tiền tố MONGODB_URI=.
+ */
+function normalizeMongoConnectionConfig(rawUri, options = {}) {
+  const rawTrimmed = String(rawUri || '').trim();
+  let cleaned = stripWrappingQuotes(rawTrimmed);
+  const envAssignMatch = /^MONGODB_URI\s*=\s*(.+)$/i.exec(cleaned);
+  if (envAssignMatch && /^["']?mongodb(?:\+srv)?:\/\//i.test(envAssignMatch[1].trim())) {
+    cleaned = stripWrappingQuotes(envAssignMatch[1]);
+  }
+  if (!cleaned) {
     throw new Error(
       '[MongoDB] Thiếu biến môi trường MONGODB_URI. Vui lòng cấu hình chuỗi kết nối MongoDB Atlas/Local trong .env.'
+    );
+  }
+
+  const schemeMatch = /^(mongodb(?:\+srv)?:\/\/)/i.exec(cleaned);
+  if (!schemeMatch) {
+    throw new Error(
+      '[MongoDB] MONGODB_URI không hợp lệ: chuỗi kết nối phải bắt đầu bằng "mongodb://" hoặc "mongodb+srv://".'
+    );
+  }
+
+  const scheme = schemeMatch[1].toLowerCase();
+  const rest = cleaned.slice(schemeMatch[0].length);
+  let authorityEnd = rest.length;
+  for (let i = 0; i < rest.length; i += 1) {
+    const ch = rest[i];
+    if (ch === '/' || ch === '?' || ch === '#') {
+      authorityEnd = i;
+      break;
+    }
+  }
+
+  const authority = rest.slice(0, authorityEnd);
+  if (!authority) {
+    throw new Error('[MongoDB] MONGODB_URI thiếu thông tin host kết nối.');
+  }
+  const afterAuthority = rest.slice(authorityEnd);
+
+  let normalizedAfterAuthority = afterAuthority;
+  let uriDbName = '';
+
+  if (afterAuthority.startsWith('/')) {
+    let suffixStart = afterAuthority.length;
+    for (let i = 1; i < afterAuthority.length; i += 1) {
+      const ch = afterAuthority[i];
+      if (ch === '?' || ch === '#') {
+        suffixStart = i;
+        break;
+      }
+    }
+    const rawPath = afterAuthority.slice(0, suffixStart);
+    const suffix = afterAuthority.slice(suffixStart);
+    uriDbName = sanitizeMongoDbName(rawPath, 'database trong MONGODB_URI');
+    const normalizedPath = uriDbName ? `/${encodeURIComponent(uriDbName)}` : '/';
+    normalizedAfterAuthority = `${normalizedPath}${suffix}`;
+  }
+
+  const explicitDbRaw =
+    options.dbName !== undefined && options.dbName !== null
+      ? options.dbName
+      : process.env.MONGODB_DB_NAME;
+  const explicitDbName = sanitizeMongoDbName(explicitDbRaw, 'MONGODB_DB_NAME');
+  const uri = `${scheme}${authority}${normalizedAfterAuthority}`;
+  const effectiveDbName = explicitDbName || uriDbName || '';
+
+  return {
+    uri,
+    dbName: effectiveDbName || undefined,
+    uriDbName: uriDbName || undefined,
+    explicitDbName: explicitDbName || undefined,
+    normalized: uri !== rawTrimmed,
+  };
+}
+
+async function connectMongoDatabase(mongoUri, options = {}) {
+  const candidateUri =
+    mongoUri !== undefined && mongoUri !== null && String(mongoUri).trim() !== ''
+      ? mongoUri
+      : process.env.MONGODB_URI;
+  const mongoConfig = normalizeMongoConnectionConfig(candidateUri, options);
+  if (mongoConfig.normalized) {
+    console.warn(
+      `[MongoDB] Đã tự động chuẩn hóa đường dẫn database trong MONGODB_URI (db="${mongoConfig.uriDbName || mongoConfig.dbName || 'default'}") để tránh lỗi namespace.`
     );
   }
 
   const dek = resolveDataEncryptionKey(options.dataEncryptionKey);
   const pepper = resolveTokenPepper(options.tokenPepper);
 
-  await mongoose.connect(uri, {
+  const connectOptions = {
     serverSelectionTimeoutMS: options.serverSelectionTimeoutMS || 8000,
     maxPoolSize: options.maxPoolSize || 10,
-  });
+  };
+  if (mongoConfig.explicitDbName) {
+    connectOptions.dbName = mongoConfig.explicitDbName;
+  }
+
+  await mongoose.connect(mongoConfig.uri, connectOptions);
 
   // 1) Dọn các index cũ không có partialFilterExpression (tokenId_1, tokenHash_1, caseCode_1)
   // để tránh lỗi E11000 { caseCode: null } hoặc { tokenHash: null } từ dữ liệu/schema phiên bản cũ.
   async function dropLegacyReportIndexes() {
+    const isNamespaceMissing = (err) =>
+      err && (err.code === 26 || err.codeName === 'NamespaceNotFound');
+
     try {
       const existingIndexes = await ReportModel.collection.indexes();
       for (const idx of existingIndexes) {
@@ -756,8 +878,10 @@ async function connectMongoDatabase(mongoUri, options = {}) {
           await ReportModel.collection.dropIndex(idx.name).catch(() => {});
         }
       }
-    } catch {
-      // Collection chưa tồn tại khi khởi tạo mới
+    } catch (err) {
+      if (!isNamespaceMissing(err)) {
+        console.warn('[MongoDB Migration] Cảnh báo khi kiểm tra index reports cũ:', err?.message || err);
+      }
     }
 
     try {
@@ -769,8 +893,13 @@ async function connectMongoDatabase(mongoUri, options = {}) {
           await CounselorFeedbackModel.collection.dropIndex(idx.name).catch(() => {});
         }
       }
-    } catch {
-      // Collection chưa tồn tại khi khởi tạo mới
+    } catch (err) {
+      if (!isNamespaceMissing(err)) {
+        console.warn(
+          '[MongoDB Migration] Cảnh báo khi kiểm tra index feedbacks cũ:',
+          err?.message || err
+        );
+      }
     }
   }
 
@@ -1391,6 +1520,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
           textContent: 1,
           studentNote: 1,
           ocrText: 1,
+          aiEngine: 1,
           imageHash: 1,
           imagePerceptualHash: 1,
           imagePhash: 1,
@@ -1415,6 +1545,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         textContent: safeDecrypt(d.textContent || '', dek, d.caseCode),
         studentNote: safeDecrypt(d.studentNote || '', dek, d.caseCode),
         ocrText: safeDecrypt(d.ocrText || '', dek, d.caseCode),
+        aiEngine: d.aiEngine || null,
         imageHash: d.imageHash || null,
         imagePerceptualHash: d.imagePerceptualHash || null,
         imagePhash: d.imagePhash || null,
@@ -2778,6 +2909,7 @@ function createMemoryDatabase(options = {}) {
           textContent: safeDecrypt(d.textContent || '', dek, d.caseCode),
           studentNote: safeDecrypt(d.studentNote || '', dek, d.caseCode),
           ocrText: safeDecrypt(d.ocrText || '', dek, d.caseCode),
+          aiEngine: d.aiEngine || null,
           imageHash: d.imageHash || null,
           imagePerceptualHash: d.imagePerceptualHash || null,
           imagePhash: d.imagePhash || null,
@@ -3543,6 +3675,7 @@ if (require.main === module) {
 module.exports = {
   connectMongoDatabase,
   createMemoryDatabase,
+  normalizeMongoConnectionConfig,
   sanitizeReport,
   sanitizeReportForStudent,
   sanitizeMessage,

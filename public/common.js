@@ -2,6 +2,50 @@
   'use strict';
 
   const STORAGE_THEME = 'safeschool_theme';
+  const STORAGE_COLOR_MODE = 'safeschool_color_mode';
+  const STORAGE_UI_THEME = 'safeschool_ui_theme';
+  const STORAGE_SNOW = 'safeschool_snow';
+  const STORAGE_BGM_ENABLED = 'safeschool_bgm_enabled';
+  const STORAGE_BGM_TRACK = 'safeschool_bgm_track';
+  const STORAGE_BGM_VOLUME = 'safeschool_bgm_volume';
+
+  const VALID_UI_THEMES = ['christmas', 'default', 'calm', 'midnight'];
+  const VALID_BGM_TRACKS = ['christmas', 'piano', 'lofi_rain'];
+  const loadedScriptPromises = new Map();
+
+  function loadScriptOnce(src) {
+    if (loadedScriptPromises.has(src)) return loadedScriptPromises.get(src);
+    const p = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.async = true;
+      s.onload = () => resolve(true);
+      s.onerror = () => {
+        loadedScriptPromises.delete(src);
+        reject(new Error(`Failed to load ${src}`));
+      };
+      document.head.appendChild(s);
+    });
+    loadedScriptPromises.set(src, p);
+    return p;
+  }
+
+  function safeStorageGet(key, fallback = null) {
+    try {
+      const val = localStorage.getItem(key);
+      return val === null ? fallback : val;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function safeStorageSet(key, value) {
+    try {
+      localStorage.setItem(key, String(value));
+    } catch {
+      // Ignore storage blocks
+    }
+  }
 
   const RISK_META = {
     1: {
@@ -433,27 +477,83 @@
   }
 
   function getStoredTheme() {
-    try {
-      const value = localStorage.getItem(STORAGE_THEME);
-      return value === 'dark' || value === 'light' ? value : null;
-    } catch {
-      return null;
+    const mode = safeStorageGet(STORAGE_COLOR_MODE, null);
+    if (mode === 'dark' || mode === 'light' || mode === 'system') return mode;
+    const legacy = safeStorageGet(STORAGE_THEME, null);
+    return legacy === 'dark' || legacy === 'light' ? legacy : 'system';
+  }
+
+  function getStoredUiTheme() {
+    const t = safeStorageGet(STORAGE_UI_THEME, 'christmas');
+    return VALID_UI_THEMES.includes(t) ? t : 'christmas';
+  }
+
+  function getStoredSnowEnabled() {
+    const v = safeStorageGet(STORAGE_SNOW, '1');
+    return v !== '0' && v !== 'false';
+  }
+
+  function getStoredBgmState() {
+    const enabled = safeStorageGet(STORAGE_BGM_ENABLED, '0') === '1';
+    const rawTrack = safeStorageGet(STORAGE_BGM_TRACK, 'christmas');
+    const track = VALID_BGM_TRACKS.includes(rawTrack) ? rawTrack : 'christmas';
+    const rawVol = Number.parseInt(String(safeStorageGet(STORAGE_BGM_VOLUME, '25')), 10);
+    const volume = Number.isFinite(rawVol) ? Math.max(0, Math.min(100, rawVol)) : 25;
+    return { enabled, track, volume };
+  }
+
+  function syncSnowEffect(uiTheme, snowEnabled) {
+    const active = uiTheme === 'christmas' && snowEnabled;
+    document.documentElement.setAttribute('data-snow', active ? '1' : '0');
+    if (active) {
+      loadScriptOnce('/christmas.js')
+        .then(() => {
+          if (document.documentElement.getAttribute('data-snow') === '1') {
+            window.SafeSchoolSnow?.start?.();
+          }
+        })
+        .catch(() => {});
+    } else if (window.SafeSchoolSnow) {
+      window.SafeSchoolSnow.stop();
     }
   }
 
-  function applyTheme(storedPreference) {
+  function applyTheme(storedPreference, explicitUiTheme = null, explicitSnow = null) {
+    const colorMode =
+      storedPreference === 'dark' || storedPreference === 'light' || storedPreference === 'system'
+        ? storedPreference
+        : getStoredTheme();
+    const uiTheme =
+      explicitUiTheme && VALID_UI_THEMES.includes(explicitUiTheme)
+        ? explicitUiTheme
+        : getStoredUiTheme();
+    const snowEnabled = explicitSnow === null ? getStoredSnowEnabled() : Boolean(explicitSnow);
+
     const prefersDark = Boolean(
       window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
     );
-    const effective = storedPreference || (prefersDark ? 'dark' : 'light');
-    const isDark = effective === 'dark';
+    const isDark = colorMode === 'dark' || (colorMode !== 'light' && prefersDark);
 
-    document.documentElement.classList.toggle('dark', isDark);
-    document.documentElement.classList.toggle('light', !isDark);
+    const root = document.documentElement;
+    root.classList.toggle('dark', isDark);
+    root.classList.toggle('light', !isDark);
+    root.setAttribute('data-theme', uiTheme);
+    root.setAttribute('data-color-mode', colorMode);
 
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) {
-      meta.content = storedPreference || 'light dark';
+      meta.content = colorMode === 'dark' || colorMode === 'light' ? colorMode : 'light dark';
+    }
+
+    const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeColorMeta) {
+      const colors = {
+        christmas: isDark ? '#081512' : '#15803d',
+        default: isDark ? '#0b1120' : '#0f766e',
+        calm: isDark ? '#0d1821' : '#0f766e',
+        midnight: isDark ? '#05070b' : '#1d4ed8',
+      };
+      themeColorMeta.content = colors[uiTheme] || '#15803d';
     }
 
     const btn = document.getElementById('btn-theme-toggle');
@@ -466,28 +566,235 @@
       label.textContent = isDark ? 'Sáng' : 'Tối';
     }
 
+    syncSnowEffect(uiTheme, snowEnabled);
+    syncSettingsDialogControls();
+
     for (const cb of themeChangeCallbacks) {
       try {
-        cb(isDark);
+        cb(isDark, uiTheme);
       } catch {
         // Ignore callback errors
       }
     }
   }
 
+  function syncSettingsDialogControls() {
+    const colorMode = getStoredTheme();
+    const uiTheme = getStoredUiTheme();
+    const snowEnabled = getStoredSnowEnabled();
+    const bgm = getStoredBgmState();
+
+    for (const btn of document.querySelectorAll('[data-setting-color-mode]')) {
+      const active = btn.getAttribute('data-setting-color-mode') === colorMode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+
+    for (const card of document.querySelectorAll('[data-setting-theme]')) {
+      const active = card.getAttribute('data-setting-theme') === uiTheme;
+      card.classList.toggle('is-active', active);
+      card.setAttribute('aria-pressed', String(active));
+    }
+
+    const snowToggle = document.getElementById('setting-snow-toggle');
+    if (snowToggle) {
+      snowToggle.checked = snowEnabled;
+      snowToggle.disabled = uiTheme !== 'christmas';
+    }
+    const snowHint = document.getElementById('setting-snow-hint');
+    if (snowHint) {
+      snowHint.textContent =
+        uiTheme === 'christmas'
+          ? 'Tối ưu 60FPS nhẹ pin (tự tạm dừng khi ẩn tab).'
+          : 'Chỉ áp dụng khi chọn bộ giao diện Giáng sinh.';
+    }
+
+    const bgmToggle = document.getElementById('setting-bgm-toggle');
+    if (bgmToggle) {
+      bgmToggle.checked = bgm.enabled;
+    }
+
+    for (const radio of document.querySelectorAll('input[name="setting_bgm_track"]')) {
+      radio.checked = radio.value === bgm.track;
+    }
+
+    const volSlider = document.getElementById('setting-bgm-volume');
+    const volLabel = document.getElementById('setting-bgm-volume-label');
+    if (volSlider) volSlider.value = String(bgm.volume);
+    if (volLabel) volLabel.textContent = `${bgm.volume}%`;
+
+    const quickBgmBtn = document.getElementById('btn-bgm-quick');
+    if (quickBgmBtn) {
+      quickBgmBtn.hidden = !bgm.enabled;
+      quickBgmBtn.setAttribute('aria-pressed', String(Boolean(window.SafeSchoolBGM?.isPlaying?.())));
+    }
+  }
+
+  async function applyBgmSettings({ startIfEnabled = true } = {}) {
+    const bgm = getStoredBgmState();
+    syncSettingsDialogControls();
+    if (!bgm.enabled) {
+      window.SafeSchoolBGM?.stop?.();
+      syncSettingsDialogControls();
+      return;
+    }
+    if (!startIfEnabled) return;
+    try {
+      await loadScriptOnce('/bgm.js');
+      if (getStoredBgmState().enabled && window.SafeSchoolBGM) {
+        if (window.SafeSchoolBGM.isPlaying()) {
+          window.SafeSchoolBGM.setTrack(bgm.track);
+          window.SafeSchoolBGM.setVolume(bgm.volume);
+        } else {
+          window.SafeSchoolBGM.start(bgm.track, bgm.volume);
+        }
+      }
+      syncSettingsDialogControls();
+    } catch {
+      // Ignore audio load errors
+    }
+  }
+
+  function stopAllAmbientEffects() {
+    safeStorageSet(STORAGE_BGM_ENABLED, '0');
+    window.SafeSchoolBGM?.stop?.();
+    window.SafeSchoolSnow?.stop?.();
+    syncSettingsDialogControls();
+  }
+
+  function initSettingsControls() {
+    const settingsBtn = document.getElementById('btn-settings-open');
+    const settingsDialog = document.getElementById('settings-dialog');
+    if (settingsBtn && settingsDialog) {
+      settingsBtn.addEventListener('click', () => {
+        syncSettingsDialogControls();
+        if (!settingsDialog.open) settingsDialog.showModal();
+      });
+    }
+
+    for (const btn of document.querySelectorAll('[data-setting-color-mode]')) {
+      btn.addEventListener('click', () => {
+        const mode = btn.getAttribute('data-setting-color-mode');
+        if (!['dark', 'light', 'system'].includes(mode)) return;
+        safeStorageSet(STORAGE_COLOR_MODE, mode);
+        if (mode === 'dark' || mode === 'light') {
+          safeStorageSet(STORAGE_THEME, mode);
+        } else {
+          try {
+            localStorage.removeItem(STORAGE_THEME);
+          } catch {}
+        }
+        applyTheme(mode);
+        const msg =
+          mode === 'dark'
+            ? 'Đã chọn Chế độ Tối.'
+            : mode === 'light'
+              ? 'Đã chọn Chế độ Sáng.'
+              : 'Đã chuyển chế độ màu theo thiết bị.';
+        announceSR(msg);
+      });
+    }
+
+    for (const card of document.querySelectorAll('[data-setting-theme]')) {
+      card.addEventListener('click', () => {
+        const nextUiTheme = card.getAttribute('data-setting-theme');
+        if (!VALID_UI_THEMES.includes(nextUiTheme)) return;
+        safeStorageSet(STORAGE_UI_THEME, nextUiTheme);
+        applyTheme(getStoredTheme(), nextUiTheme);
+        announceSR(`Đã đổi giao diện sang ${card.textContent.trim()}.`);
+      });
+    }
+
+    const snowToggle = document.getElementById('setting-snow-toggle');
+    snowToggle?.addEventListener('change', () => {
+      const enabled = Boolean(snowToggle.checked);
+      safeStorageSet(STORAGE_SNOW, enabled ? '1' : '0');
+      applyTheme(getStoredTheme(), getStoredUiTheme(), enabled);
+    });
+
+    const bgmToggle = document.getElementById('setting-bgm-toggle');
+    bgmToggle?.addEventListener('change', () => {
+      const enabled = Boolean(bgmToggle.checked);
+      safeStorageSet(STORAGE_BGM_ENABLED, enabled ? '1' : '0');
+      applyBgmSettings({ startIfEnabled: true });
+      announceSR(enabled ? 'Đã bật nhạc nền thư giãn.' : 'Đã tắt nhạc nền.');
+    });
+
+    for (const radio of document.querySelectorAll('input[name="setting_bgm_track"]')) {
+      radio.addEventListener('change', () => {
+        if (!radio.checked || !VALID_BGM_TRACKS.includes(radio.value)) return;
+        safeStorageSet(STORAGE_BGM_TRACK, radio.value);
+        if (!getStoredBgmState().enabled) {
+          safeStorageSet(STORAGE_BGM_ENABLED, '1');
+        }
+        applyBgmSettings({ startIfEnabled: true });
+      });
+    }
+
+    const volSlider = document.getElementById('setting-bgm-volume');
+    volSlider?.addEventListener('input', () => {
+      const vol = Math.max(0, Math.min(100, Number.parseInt(volSlider.value, 10) || 0));
+      safeStorageSet(STORAGE_BGM_VOLUME, vol);
+      const volLabel = document.getElementById('setting-bgm-volume-label');
+      if (volLabel) volLabel.textContent = `${vol}%`;
+      if (window.SafeSchoolBGM?.isPlaying?.()) {
+        window.SafeSchoolBGM.setVolume(vol);
+      }
+    });
+
+    const quickBgmBtn = document.getElementById('btn-bgm-quick');
+    quickBgmBtn?.addEventListener('click', () => {
+      const bgm = getStoredBgmState();
+      if (bgm.enabled && window.SafeSchoolBGM?.isPlaying?.()) {
+        safeStorageSet(STORAGE_BGM_ENABLED, '0');
+        applyBgmSettings({ startIfEnabled: false });
+        showToast('Đã tắt nhạc nền.', 'default');
+      } else {
+        safeStorageSet(STORAGE_BGM_ENABLED, '1');
+        applyBgmSettings({ startIfEnabled: true });
+      }
+    });
+
+    const settingsTourBtn = document.getElementById('btn-settings-start-tour');
+    settingsTourBtn?.addEventListener('click', () => {
+      if (settingsDialog?.open) settingsDialog.close();
+      document.getElementById('btn-start-tour')?.click();
+    });
+
+    // Tuân thủ Autoplay Policy: nếu học sinh đã bật nhạc ở phiên trước, chỉ phát sau chạm đầu tiên (và tự resume nếu Safari treo AudioContext)
+    if (getStoredBgmState().enabled) {
+      const resumeOnGesture = () => {
+        window.removeEventListener('pointerdown', resumeOnGesture);
+        window.removeEventListener('keydown', resumeOnGesture);
+        if (getStoredBgmState().enabled && !window.SafeSchoolBGM?.isPlaying?.()) {
+          applyBgmSettings({ startIfEnabled: true });
+        } else {
+          window.SafeSchoolBGM?.resumeIfSuspended?.();
+        }
+      };
+      window.addEventListener('pointerdown', resumeOnGesture, { once: true, passive: true });
+      window.addEventListener('keydown', resumeOnGesture, { once: true, passive: true });
+    }
+    window.addEventListener(
+      'pointerdown',
+      () => {
+        window.SafeSchoolBGM?.resumeIfSuspended?.();
+      },
+      { passive: true }
+    );
+  }
+
   function initThemeToggle() {
-    applyTheme(getStoredTheme());
+    applyTheme(getStoredTheme(), getStoredUiTheme(), getStoredSnowEnabled());
+    initSettingsControls();
 
     const toggleBtn = document.getElementById('btn-theme-toggle');
     if (toggleBtn) {
       toggleBtn.addEventListener('click', () => {
         const currentlyDark = document.documentElement.classList.contains('dark');
         const nextTheme = currentlyDark ? 'light' : 'dark';
-        try {
-          localStorage.setItem(STORAGE_THEME, nextTheme);
-        } catch {
-          // Ignore storage blocks
-        }
+        safeStorageSet(STORAGE_COLOR_MODE, nextTheme);
+        safeStorageSet(STORAGE_THEME, nextTheme);
         applyTheme(nextTheme);
         announceSR(
           nextTheme === 'dark' ? 'Đã chuyển sang chế độ Tối.' : 'Đã chuyển sang chế độ Sáng.'
@@ -498,7 +805,7 @@
     if (window.matchMedia) {
       const media = window.matchMedia('(prefers-color-scheme: dark)');
       const onOsChange = () => {
-        if (!getStoredTheme()) applyTheme(null);
+        if (getStoredTheme() === 'system') applyTheme('system');
       };
       if (typeof media.addEventListener === 'function') {
         media.addEventListener('change', onOsChange);
@@ -506,35 +813,38 @@
     }
 
     window.addEventListener('storage', (event) => {
-      if (event.key === STORAGE_THEME) {
-        applyTheme(getStoredTheme());
+      if (
+        [
+          STORAGE_THEME,
+          STORAGE_COLOR_MODE,
+          STORAGE_UI_THEME,
+          STORAGE_SNOW,
+          STORAGE_BGM_ENABLED,
+          STORAGE_BGM_TRACK,
+          STORAGE_BGM_VOLUME,
+        ].includes(event.key)
+      ) {
+        applyTheme(getStoredTheme(), getStoredUiTheme(), getStoredSnowEnabled());
+        if (!getStoredBgmState().enabled) {
+          window.SafeSchoolBGM?.stop?.();
+        } else if (window.SafeSchoolBGM?.isPlaying?.()) {
+          const synced = getStoredBgmState();
+          window.SafeSchoolBGM.setTrack(synced.track);
+          window.SafeSchoolBGM.setVolume(synced.volume);
+        }
       }
     });
   }
+
+  const CLIENT_URGENT_RE =
+    /(?:^|[^\p{L}\p{N}])(?:tự\s+(?:tử|sát|hại|làm\s+hại)|tu\s+(?:tu|sat|hai|lam\s+hai)|rạch\s+tay|rach\s+tay|cắt\s+(?:cổ\s+)?tay|cat\s+(?:co\s+)?tay|muốn\s+(?:chết|biến\s+mất)|muon\s+(?:chet|bien\s+mat)|không\s+(?:muốn|nên)\s+sống|khong\s+(?:muon|nen)\s+song|nhảy\s+(?:lầu|cầu|sông)|nhay\s+(?:lau|cau|song)|uống\s+thuốc\s+(?:sâu|ngủ)|uong\s+thuoc\s+(?:sau|ngu)|kết\s+thúc\s+cuộc\s+đời|ket\s+thuc\s+cuoc\s+doi|đi\s+chết\s+đi|di\s+chet\s+di|giết|giet\s+(?:m|mày|may|nó|no|chết|chet|em)|chém|chem\s+(?:mày|may|chết|chet)|đâm\s+(?:chết|cho|mày)|cầm\s+dao|cam\s+dao|đập(?!\s+(?:hộp|bóng|muỗi))|dap\s+(?:m|mày|may|nó|no|chết|chet|vỡ\s+mặt|vo\s+mat|nhập\s+viện)|đấm\s+(?:vỡ\s+mồm|vỡ\s+mặt|chết)|tát\s+(?:cho\s+)?vỡ\s+mồm|đánh\s+(?:hội\s+đồng|mày|m|tao|nó|chết|vỡ\s+mồm|vỡ\s+mặt|nhập\s+viện)|danh\s+(?:hoi\s+dong|may|m|no|chet|vo\s+mom|vo\s+mat|nhap\s+vien)|chặn\s+(?:đường|đánh|ngoài\s+cổng|cổng)|chan\s+(?:duong|danh|ngoai\s+cong|cong)|trả\s+giá|tra\s+gia|biết\s+tay\s+(?:tao|t)|biet\s+tay\s+(?:tao|t)|dọa\s+(?:đánh|giết)|doa\s+(?:danh|giet)|hành\s+hung|hanh\s+hung|tống\s+tiền|tong\s+tien|ảnh\s+(?:nóng|nhạy\s+cảm)|clip\s+nóng|tung\s+(?:ảnh|clip)|suicide|kill\s+myself|self\s+harm|blackmail)(?=$|[^\p{L}\p{N}])/iu;
 
   /**
    * Phản hồi Sơ cứu Tâm lý Tức thì phía Client (0ms - không phải chờ mạng).
    */
   function computeInstantFirstAidClient(rawText) {
-    const lower = String(rawText || '').toLowerCase();
-    const urgentKeywords = [
-      'tự tử',
-      'tu tu',
-      'tự hại',
-      'rạch tay',
-      'muốn chết',
-      'nhảy lầu',
-      'giết',
-      'đánh hội đồng',
-      'tống tiền',
-      'ảnh nóng',
-      'clip nóng',
-      'tung ảnh',
-      'suicide',
-      'kill myself',
-      'blackmail',
-    ];
-    const isUrgent = urgentKeywords.some((k) => lower.includes(k));
+    const nfc = String(rawText || '').normalize('NFC').toLowerCase();
+    const isUrgent = Boolean(nfc.trim()) && CLIENT_URGENT_RE.test(nfc);
     if (isUrgent) {
       return {
         isUrgent: true,
@@ -558,6 +868,7 @@
     initModernWebFallbacks,
     initThemeToggle,
     onThemeChange,
+    stopAllAmbientEffects,
     announceSR,
     showToast,
     refreshIcons,

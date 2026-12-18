@@ -19,7 +19,7 @@ const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STRIP_BYTES: usize = 12 * 1024 * 1024;
 const MAX_IMAGE_DIM: u32 = 4096;
 const MAX_IMAGE_PIXELS: u64 = 16_777_216;
-const MAX_OCR_DIM: u32 = 2200;
+const MAX_OCR_DIM: u32 = 2600;
 const OCR_PADDING_PX: u32 = 16;
 const QUALITY_DOWNSCALE_MAX_W: u32 = 640;
 const CROCKFORD_SAFE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
@@ -1204,13 +1204,14 @@ fn run_preprocess_ocr_from_decoded(decoded: &DynamicImage) -> Result<(Vec<u8>, b
     }
     let avg_luminance = sum_luma as f64 / n_luma as f64;
     let dark_ratio = dark_pixels as f64 / n_luma as f64;
-    let dark_mode_inverted = avg_luminance < 120.0 || (dark_ratio > 0.58 && avg_luminance < 145.0);
+    let dark_mode_inverted = avg_luminance < 128.0 || (dark_ratio > 0.55 && avg_luminance < 148.0);
 
     let original_width = decoded.width();
     let original_height = decoded.height();
     let max_orig = original_width.max(original_height).max(1);
     let (target_width, target_height) = if original_width > 0 && original_width < 1200 {
-        let scale = 2.0f64.min((MAX_OCR_DIM as f64) / (max_orig as f64));
+        let desired_scale = if original_width < 920 { 2.4f64 } else { 2.1f64 };
+        let scale = desired_scale.min((MAX_OCR_DIM as f64) / (max_orig as f64));
         (
             ((original_width as f64) * scale).round().max(1.0) as u32,
             ((original_height as f64) * scale).round().max(1.0) as u32,
@@ -1260,14 +1261,17 @@ fn run_preprocess_ocr_from_decoded(decoded: &DynamicImage) -> Result<(Vec<u8>, b
         gray = rgb_to_luma_vec(&resized);
     }
 
-    // Gentle P01..P99 contrast stretch so faint gray text snaps cleanly without erasing thin Vietnamese diacritics
+    // Gentle P00.05..P99.5 contrast stretch so sparse 1-bubble screenshots (<1% text pixels)
+    // never clip text ink into the bubble background, while preserving thin diacritics.
     let mut hist = [0u32; 256];
     for &px in &gray {
         hist[px as usize] += 1;
     }
     let total_px = gray.len().max(1);
-    let low_cut = ((total_px as f64) * 0.01).ceil() as u32;
-    let high_cut = ((total_px as f64) * 0.01).ceil() as u32;
+    let low_cut_p1 = ((total_px as f64) * 0.01).ceil().max(1.0) as u32;
+    let low_cut_sparse = ((total_px as f64) * 0.0005).round().clamp(1.0, 250.0) as u32;
+    let low_cut = if dark_mode_inverted { low_cut_sparse } else { low_cut_p1 };
+    let high_cut = ((total_px as f64) * 0.01).ceil().max(1.0) as u32;
     let mut min_v = 0u8;
     let mut cum = 0u32;
     for (v, &c) in hist.iter().enumerate() {
@@ -1275,6 +1279,16 @@ fn run_preprocess_ocr_from_decoded(decoded: &DynamicImage) -> Result<(Vec<u8>, b
         if cum >= low_cut {
             min_v = v as u8;
             break;
+        }
+    }
+    if !dark_mode_inverted && min_v > 75 {
+        cum = 0;
+        for (v, &c) in hist.iter().enumerate() {
+            cum += c;
+            if cum >= low_cut_sparse {
+                min_v = v as u8;
+                break;
+            }
         }
     }
     let mut max_v = 255u8;
@@ -1292,6 +1306,43 @@ fn run_preprocess_ocr_from_decoded(decoded: &DynamicImage) -> Result<(Vec<u8>, b
         for px in &mut gray {
             let norm = (((*px as f64) - (min_v as f64)) * 255.0) / span;
             *px = norm.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    // In Dark Mode, Messenger/Zalo chat bubbles often retain gray/blue residual (e.g. #303030 -> ~226,
+    // #0084ff -> ~240) while dark canvas (#18191a) stretches to 255, pushing overall P75 to 255 and
+    // bypassing simple P75 thresholds. Inspect non-canvas pixels [158..248] to isolate the bubble bg.
+    if dark_mode_inverted {
+        let mut hist_mid = [0u32; 256];
+        let mut mid_count: u32 = 0;
+        for &px in &gray {
+            if (158..=248).contains(&px) {
+                hist_mid[px as usize] += 1;
+                mid_count += 1;
+            }
+        }
+        let min_bubble_px = ((gray.len() as f64) * 0.025).ceil() as u32;
+        if mid_count >= min_bubble_px {
+            let target_p25 = ((mid_count as f64) * 0.25).ceil() as u32;
+            let mut acc_dm = 0u32;
+            let mut p25_v = 248u8;
+            for (v, &c) in hist_mid.iter().enumerate().take(249).skip(158) {
+                acc_dm += c;
+                if acc_dm >= target_p25 {
+                    p25_v = v as u8;
+                    break;
+                }
+            }
+            let bg_cut = ((p25_v as f64) - 14.0).clamp(150.0, 238.0);
+            for px in &mut gray {
+                let v = *px as f64;
+                if v >= bg_cut {
+                    *px = 255;
+                } else {
+                    let ratio = (v / bg_cut).clamp(0.0, 1.0);
+                    *px = (ratio.powf(1.22) * 244.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
         }
     }
 
@@ -2134,7 +2185,39 @@ fn get_ac_matcher() -> &'static AhoCorasickMatcher {
             // Mức 3 - Bạo lực học đường / Tống tiền / Ảnh nhạy cảm
             ("danh hoi dong", PatternGroup::Risk3ViolenceBlackmail, false),
             ("chan danh", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("chan duong", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("chan cong truong", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("t dap m", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("t dap mo", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("t dap mo do", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("tao dap", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("tao dap mo", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("dap m", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("dap mo do", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("dap may", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("dap chet", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("dap nat", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("dap m o do", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("ra cong truong biet tay", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("biet tay tao", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("biet tay t", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("t danh m", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("tao danh", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("danh m", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("danh may", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("danh chet", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("bi danh", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("bi dap", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("tra gia", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("xu may", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("xu dep", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("an don", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("hanh hung", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("bop co", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("dam chet", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("chem may", PatternGroup::Risk3ViolenceBlackmail, true),
             ("doa giet", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("giet m", PatternGroup::Risk3ViolenceBlackmail, true),
             ("giet may", PatternGroup::Risk3ViolenceBlackmail, true),
             ("giet chet", PatternGroup::Risk3ViolenceBlackmail, true),
             ("de doa tinh mang", PatternGroup::Risk3ViolenceBlackmail, false),

@@ -114,7 +114,21 @@ const ANALYSIS_RESPONSE_SCHEMA = {
   additionalProperties: false,
 };
 
+const VISION_ANALYSIS_RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    extracted_text: {
+      type: 'string',
+      description: 'Toàn bộ nội dung văn bản tiếng Việt có dấu đọc trực tiếp từ ảnh chụp màn hình (trả "" nếu không có chữ).',
+    },
+    ...ANALYSIS_RESPONSE_SCHEMA.properties,
+  },
+  required: ['extracted_text', ...ANALYSIS_RESPONSE_SCHEMA.required],
+  additionalProperties: false,
+};
+
 const AnalysisResultSchema = z.object({
+  extracted_text: z.string().max(12000).nullable().optional().transform((v) => v ?? ''),
   risk_level: z.coerce.number().int().min(1).max(3),
   is_off_topic: z.boolean().optional().default(false),
   suspected_injection: z.boolean().optional().default(false),
@@ -421,7 +435,7 @@ function createGeminiAiRunner({ apiKeyPool, model: configuredModel, clientFactor
               generation_config: {
                 thinking_level: getThinkingLevelForModel(model),
                 temperature: 0.1,
-                max_output_tokens: 1024,
+                max_output_tokens: 1280,
               },
               store: false,
             },
@@ -459,7 +473,7 @@ function createGeminiAiRunner({ apiKeyPool, model: configuredModel, clientFactor
                 generation_config: {
                   thinking_level: getThinkingLevelForModel(model),
                   temperature: 0.1,
-                  max_output_tokens: 1024,
+                  max_output_tokens: 1280,
                 },
                 stream: true,
                 store: false,
@@ -499,6 +513,88 @@ function createGeminiAiRunner({ apiKeyPool, model: configuredModel, clientFactor
           return attachModelMeta(guarded, modelUsed);
         },
         { canRetryOnError: () => !emittedAnyChunk }
+      );
+    },
+
+    async analyzeWithVision({ text, ocrText, image, onPartial, signal }) {
+      const base64Data = Buffer.isBuffer(image?.buffer)
+        ? image.buffer.toString('base64')
+        : String(image?.data || '');
+      if (!base64Data) {
+        return this.analyze({ text, ocrText });
+      }
+      const mimeType = String(image?.mimeType || 'image/webp');
+      const promptText = [
+        buildTextOnlyAnalysisPrompt({ text, ocrText }),
+        'ẢNH CHỤP MÀN HÌNH ĐÍNH KÈM: Hãy đọc trực tiếp toàn bộ chữ tiếng Việt (có dấu & teencode) trong ảnh vào trường extracted_text và đánh giá chính xác 3 mức rủi ro ngay trong 1 lần trả lời.',
+      ].join('\n\n');
+      const systemInstruction = buildHardenedAnalysisSystemInstruction({ vision: true });
+      const wantStream = typeof onPartial === 'function';
+      let emittedAnyChunk = false;
+
+      return apiKeyPool.executeWithRotation(
+        async (apiKey) => {
+          const ai = getClient(apiKey);
+          const contentBlocks = [
+            { type: 'image', data: base64Data, mime_type: mimeType },
+            { type: 'text', text: promptText },
+          ];
+          const { result, modelUsed } = await runWithModelFallback((model, requestOptions) =>
+            ai.interactions.create(
+              {
+                model,
+                system_instruction: systemInstruction,
+                input: [{ type: 'user_input', content: contentBlocks }],
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: VISION_ANALYSIS_RESPONSE_SCHEMA,
+                },
+                generation_config: {
+                  thinking_level: getThinkingLevelForModel(model),
+                  temperature: 0.1,
+                  max_output_tokens: 1536,
+                },
+                ...(wantStream ? { stream: true } : {}),
+                store: false,
+              },
+              requestOptions
+            )
+          );
+
+          let rawOutput = '';
+          if (wantStream && result && typeof result[Symbol.asyncIterator] === 'function') {
+            let lastSig = '';
+            for await (const ev of result) {
+              if (signal?.aborted) break;
+              if (ev.event_type === 'step.delta' && ev.delta?.type === 'text' && ev.delta.text) {
+                emittedAnyChunk = true;
+                rawOutput += ev.delta.text;
+                const fields = extractCompletedJsonFields(rawOutput);
+                const partialGuard = guardAiChatOutput(JSON.stringify(fields));
+                if (!partialGuard.guarded) {
+                  const sig = JSON.stringify(fields);
+                  if (sig !== lastSig && Object.keys(fields).length > 0) {
+                    lastSig = sig;
+                    onPartial(fields);
+                  }
+                }
+              } else if (ev.event_type === 'error' && ev.error) {
+                const err = new Error(ev.error.message || 'Lỗi stream từ Gemini Vision.');
+                err.status = ev.error.code || 502;
+                throw err;
+              }
+            }
+          } else {
+            rawOutput = extractInteractionText(result);
+          }
+
+          if (!rawOutput.trim()) throw new Error('Phản hồi từ Gemini Vision trống.');
+          const parsed = parseJsonResponse(rawOutput);
+          const guarded = finalizeAnalysisOutput(parsed);
+          return attachModelMeta(guarded, modelUsed);
+        },
+        { canRetryOnError: () => !wantStream || !emittedAnyChunk }
       );
     },
 
@@ -646,6 +742,7 @@ module.exports = {
   ANALYSIS_SYSTEM_INSTRUCTION,
   CHAT_SYSTEM_INSTRUCTION,
   ANALYSIS_RESPONSE_SCHEMA,
+  VISION_ANALYSIS_RESPONSE_SCHEMA,
   AnalysisResultSchema,
   resolveDefaultModel,
   buildTextOnlyAnalysisPrompt,

@@ -302,7 +302,7 @@ function findDuplicateContent({
   }
 
   const normalized = normalizeText(combinedText);
-  if (normalized.length < 10) return null;
+  if (normalized.length < 20) return null;
 
   const targetHash = contentHash || computeContentHash(normalized, pepper);
   const targetTokens =
@@ -330,7 +330,7 @@ function findDuplicateContent({
     }
   }
 
-  if (normalized.length < 15 || targetTokens.length === 0) return null;
+  if (normalized.length < 20 || targetTokens.length === 0) return null;
 
   let bestMatch = null;
   let bestScore = 0;

@@ -4,6 +4,7 @@ require('dotenv').config();
 
 const path = require('node:path');
 const crypto = require('node:crypto');
+const sharp = require('sharp');
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
@@ -22,7 +23,7 @@ const {
   normalizeReportStatus,
 } = require('./src/db/models');
 const { createApiKeyPool, parseGeminiApiKeys } = require('./src/services/apiKeyPool');
-const { createOcrService } = require('./src/services/ocr');
+const { createOcrService, computeOcrGarbageRatio } = require('./src/services/ocr');
 const nativeCore = require('./src/services/nativeCore');
 const { createLruTtlCache } = require('./src/services/lruCache');
 const {
@@ -648,6 +649,40 @@ function createApp(options = {}) {
     };
   }
 
+  async function prepareImageForVision(imageBuffer) {
+    try {
+      const webpBuffer = await sharp(imageBuffer, { failOn: 'none' })
+        .rotate()
+        .resize({ width: 1280, withoutEnlargement: true })
+        .webp({ quality: 80 })
+        .toBuffer();
+      return {
+        buffer: webpBuffer,
+        data: webpBuffer.toString('base64'),
+        mimeType: 'image/webp',
+      };
+    } catch {
+      try {
+        const jpegBuffer = await sharp(imageBuffer, { failOn: 'none' })
+          .rotate()
+          .resize({ width: 1280, withoutEnlargement: true })
+          .jpeg({ quality: 80 })
+          .toBuffer();
+        return {
+          buffer: jpegBuffer,
+          data: jpegBuffer.toString('base64'),
+          mimeType: 'image/jpeg',
+        };
+      } catch {
+        return {
+          buffer: imageBuffer,
+          data: imageBuffer.toString('base64'),
+          mimeType: 'image/png',
+        };
+      }
+    }
+  }
+
   function computeAnalyzeCacheKey(text, ocrText, imageHash) {
     const normText = normalizeText(text);
     const normOcr = normalizeText(ocrText);
@@ -657,10 +692,8 @@ function createApp(options = {}) {
     hash.update(normText);
     hash.update('\0');
     hash.update(normOcr);
-    if (!normText && !normOcr) {
-      hash.update('\0');
-      hash.update(String(imageHash || ''));
-    }
+    hash.update('\0');
+    hash.update(String(imageHash || ''));
     return hash.digest('hex');
   }
 
@@ -794,95 +827,123 @@ function createApp(options = {}) {
     let duplicateReason = null;
     let similarityScore = 0;
 
-    const recentReports = await db.findRecentForDeduplication(200);
-
-    let dupImg = null;
+    const recentReportsPromise = db.findRecentForDeduplication(200);
     const incomingCleanTextNorm = normalizeText(cleanText);
     const incomingNoteNorm = normalizeText(cleanNote);
 
     if (parsedImage) {
       imageHash = imageInspection?.sha256 || computeSha256(parsedImage.buffer);
-      if (imageInspection?.dhash) {
-        imagePerceptualHash = imageInspection.dhash;
-      } else {
-        try {
-          imagePerceptualHash = await computeImageDHash(parsedImage.buffer);
-        } catch {
-          imagePerceptualHash = null;
-        }
-      }
-      if (imageInspection?.phash) {
-        imagePhash = imageInspection.phash;
-      } else {
-        try {
-          imagePhash = await computeImagePHash(parsedImage.buffer);
-        } catch {
-          imagePhash = null;
-        }
-      }
+      const [dHashResolved, pHashResolved] = await Promise.all([
+        imageInspection?.dhash
+          ? Promise.resolve(imageInspection.dhash)
+          : computeImageDHash(parsedImage.buffer).catch(() => null),
+        imageInspection?.phash
+          ? Promise.resolve(imageInspection.phash)
+          : computeImagePHash(parsedImage.buffer).catch(() => null),
+      ]);
+      imagePerceptualHash = dHashResolved;
+      imagePhash = pHashResolved;
+    }
 
-      dupImg = findDuplicateImage({
-        imageHash,
-        imagePerceptualHash,
-        imagePhash,
-        recentReports,
-      });
+    const recentReports = await recentReportsPromise;
 
-      // Chỉ bỏ qua Local OCR khi trùng khớp tuyệt đối SHA-256 (IMAGE_EXACT).
-      // Với IMAGE_SIMILAR (dHash/pHash), vẫn chạy Local OCR (0 Token Cloud) để tránh nhầm ảnh chat khác chữ cùng giao diện.
+    if (parsedImage) {
       const exactImageReports = imageHash
         ? recentReports.filter((r) => r.imageHash && r.imageHash === imageHash)
         : [];
 
       if (exactImageReports.length > 0) {
-        const reusableOcrReport = exactImageReports.find(
-          (r) => Boolean(r.ocrText) || !ocrService?.enabled
+        const reusableOcrReport = exactImageReports.find((r) =>
+          ocrService?.enabled ? normalizeText(r.ocrText || '').length >= 20 : true
         );
         if (reusableOcrReport) {
-          ocrText = reusableOcrReport.ocrText || '';
-          ocrMeta.fromCache = true;
+          const candidateOcr = String(reusableOcrReport.ocrText || '').trim();
+          const candidateOcrQuality = candidateOcr
+            ? computeOcrGarbageRatio(candidateOcr)
+            : { garbageRatio: 1, meaningfulLength: 0 };
           const exactFullMatch = exactImageReports.find(
             (r) =>
-              (Boolean(r.ocrText) || !ocrService?.enabled) &&
+              (ocrService?.enabled ? normalizeText(r.ocrText || '').length >= 20 : true) &&
               normalizeText(r.textContent || '') === incomingCleanTextNorm &&
               normalizeText(r.studentNote || '') === incomingNoteNorm
           );
           if (exactFullMatch) {
-            isDuplicate = true;
-            duplicateOfCaseCode = exactFullMatch.caseCode || null;
-            duplicateReason = 'IMAGE_EXACT';
-            similarityScore = 1;
+            const exactOcrText = String(exactFullMatch.ocrText || candidateOcr || '').trim();
+            const coreText = [cleanText, cleanNote, exactOcrText].filter(Boolean).join('\n').trim();
+            const exactTriage = detectHeuristicRiskLevel(coreText);
+            const staleRiskUnderclassified =
+              exactTriage.safetyFloor &&
+              Number(exactTriage.minRiskLevel || exactTriage.riskLevel) >
+                Number(exactFullMatch.riskLevel || 1);
+            const isFallbackRecord = exactFullMatch.aiEngine === 'LOCAL_FALLBACK';
 
-            if (typeof onStage === 'function') {
-              onStage(
-                'dedup_hit',
-                'Phát hiện ảnh trùng lặp — tái sử dụng kết quả phân tích tiết kiệm Token AI...',
-                95
-              );
+            if (!staleRiskUnderclassified && !isFallbackRecord) {
+              ocrText = exactOcrText;
+              ocrMeta = {
+                confidence: ocrText ? 85 : 0,
+                garbageRatio: candidateOcrQuality.garbageRatio,
+                meaningfulLength: candidateOcrQuality.meaningfulLength,
+                lowQuality: false,
+                durationMs: 0,
+                darkModeInverted: false,
+                fromCache: true,
+              };
+              isDuplicate = true;
+              duplicateOfCaseCode = exactFullMatch.caseCode || null;
+              duplicateReason = 'IMAGE_EXACT';
+              similarityScore = 1;
+
+              if (typeof onStage === 'function') {
+                onStage(
+                  'dedup_hit',
+                  'Phát hiện ảnh trùng lặp — tái sử dụng kết quả phân tích tiết kiệm Token AI...',
+                  95
+                );
+              }
+
+              return {
+                analysis: applySafetyFloor(buildAnalysisFromReport(exactFullMatch), exactTriage),
+                ocrText,
+                ocrMeta,
+                imageHash,
+                imagePerceptualHash,
+                imagePhash,
+                forensics,
+                contentHash: computeContentHash(coreText, tokenPepper),
+                contentTokens: tokenizeText(coreText, { pepper: tokenPepper }),
+                isDuplicate,
+                duplicateOfCaseCode,
+                duplicateReason,
+                similarityScore,
+                cached: true,
+                usedFallback: false,
+                blockedByFirewall: false,
+                isOffTopic: false,
+                suspectedInjection: false,
+                aiEngine: 'DEDUP_CACHE',
+                localTriage: exactTriage,
+                modelUsed: 'dedup-cache',
+              };
             }
-
-            const coreText = [cleanText, cleanNote, ocrText].filter(Boolean).join('\n').trim();
-            return {
-              analysis: buildAnalysisFromReport(exactFullMatch),
-              ocrText,
-              ocrMeta,
-              imageHash,
-              imagePerceptualHash,
-              imagePhash,
-              forensics,
-              contentHash: computeContentHash(coreText, tokenPepper),
-              contentTokens: tokenizeText(coreText, { pepper: tokenPepper }),
-              isDuplicate,
-              duplicateOfCaseCode,
-              duplicateReason,
-              similarityScore,
-              cached: true,
-              usedFallback: false,
-              blockedByFirewall: false,
-              isOffTopic: false,
-              suspectedInjection: false,
-              aiEngine: 'DEDUP_CACHE',
-              modelUsed: 'dedup-cache',
+          } else if (!ocrService?.enabled) {
+            ocrText = candidateOcr;
+            ocrMeta.fromCache = true;
+          } else if (
+            reusableOcrReport.aiEngine !== 'LOCAL_FALLBACK' &&
+            candidateOcr &&
+            candidateOcrQuality.garbageRatio <= 0.25 &&
+            normalizeText(candidateOcr).length >= 20
+          ) {
+            // Khác ghi chú nhưng cùng ảnh SHA-256 và OCR cache đạt chất lượng -> tái sử dụng OCR với confidence hợp lệ (tránh ép Vision giả ở confidence=0)
+            ocrText = candidateOcr;
+            ocrMeta = {
+              confidence: 85,
+              garbageRatio: candidateOcrQuality.garbageRatio,
+              meaningfulLength: candidateOcrQuality.meaningfulLength,
+              lowQuality: false,
+              durationMs: 0,
+              darkModeInverted: false,
+              fromCache: true,
             };
           }
         }
@@ -899,6 +960,8 @@ function createApp(options = {}) {
           ocrText = sanitizeXssText(ocrRes.text || '').trim();
           ocrMeta = {
             confidence: ocrRes.confidence || 0,
+            garbageRatio: Number(ocrRes.garbageRatio ?? 0),
+            lowQuality: Boolean(ocrRes.lowQuality),
             durationMs: ocrRes.durationMs || 0,
             darkModeInverted: Boolean(ocrRes.darkModeInverted),
             engine: ocrRes.engine || null,
@@ -906,6 +969,13 @@ function createApp(options = {}) {
           };
         } catch {
           ocrText = '';
+          ocrMeta = {
+            ...ocrMeta,
+            confidence: 0,
+            garbageRatio: 1,
+            lowQuality: true,
+            fromCache: false,
+          };
         }
       }
     }
@@ -942,24 +1012,61 @@ function createApp(options = {}) {
       };
     }
 
-    const combinedText = [cleanText, cleanNote, ocrText].filter(Boolean).join('\n').trim();
-    const localTriage = detectHeuristicRiskLevel(`${aiInputText}\n${ocrText}`);
-    const contentHash = computeContentHash(combinedText, tokenPepper);
-    const contentTokens = tokenizeText(combinedText, { pepper: tokenPepper });
+    const ocrNormText = normalizeText(ocrText);
+    const hasShortOrEmptyOcrWithImage = Boolean(
+      parsedImage && ocrService?.enabled && ocrNormText.length < 20
+    );
+    const needsVisionFallback = Boolean(
+      parsedImage &&
+        ocrService?.enabled &&
+        (ocrText.trim().length < 15 ||
+          Number(ocrMeta.confidence || 0) < 75 ||
+          Number(ocrMeta.garbageRatio || 0) > 0.3)
+    );
 
-    const dupText = findDuplicateContent({
-      combinedText,
-      contentHash,
-      contentTokens,
-      studentNote: cleanNote,
-      recentReports,
-      pepper: tokenPepper,
-    });
+    let combinedText = [cleanText, cleanNote, ocrText].filter(Boolean).join('\n').trim();
+    let localTriage = detectHeuristicRiskLevel(`${aiInputText}\n${ocrText}`);
+    let contentHash = computeContentHash(combinedText, tokenPepper);
+    let contentTokens = tokenizeText(combinedText, { pepper: tokenPepper });
+
+    // Tuyệt đối KHÔNG khớp trùng lặp text/cache nếu có ảnh đính kèm nhưng OCR rỗng hoặc < 20 ký tự
+    const dupText = hasShortOrEmptyOcrWithImage
+      ? null
+      : findDuplicateContent({
+          combinedText,
+          contentHash,
+          contentTokens,
+          studentNote: cleanNote,
+          recentReports,
+          pepper: tokenPepper,
+        });
 
     const matchedNoteNorm = dupText ? normalizeText(dupText.matchedReport.studentNote || '') : '';
     const hasDifferentNote = incomingNoteNorm !== matchedNoteNorm;
+    const hasDifferentImageWhenShortOcr = Boolean(
+      dupText &&
+        parsedImage &&
+        dupText.matchedReport.imageHash &&
+        dupText.matchedReport.imageHash !== imageHash &&
+        ocrNormText.length < 20
+    );
 
-    if (dupText && !hasDifferentNote) {
+    const staleDupUnderclassified =
+      dupText &&
+      localTriage.safetyFloor &&
+      Number(localTriage.minRiskLevel || localTriage.riskLevel) >
+        Number(dupText.matchedReport.riskLevel || 1);
+    const isDupFallbackRecord = Boolean(
+      dupText && dupText.matchedReport.aiEngine === 'LOCAL_FALLBACK'
+    );
+
+    if (
+      dupText &&
+      !hasDifferentNote &&
+      !hasDifferentImageWhenShortOcr &&
+      !staleDupUnderclassified &&
+      !isDupFallbackRecord
+    ) {
       isDuplicate = true;
       duplicateOfCaseCode = dupText.duplicateOfCaseCode || dupText.matchedReport.caseCode || null;
       duplicateReason = dupText.reason;
@@ -970,7 +1077,7 @@ function createApp(options = {}) {
       }
 
       return {
-        analysis: buildAnalysisFromReport(dupText.matchedReport),
+        analysis: applySafetyFloor(buildAnalysisFromReport(dupText.matchedReport), localTriage),
         ocrText,
         ocrMeta,
         imageHash,
@@ -989,14 +1096,17 @@ function createApp(options = {}) {
         isOffTopic: false,
         suspectedInjection: false,
         aiEngine: 'DEDUP_CACHE',
+        localTriage,
         modelUsed: 'dedup-cache',
       };
     }
+
     let simMatchedReport = null;
     let simMatchedReason = null;
     let simMatchedSimilarity = 0;
 
-    if (parsedImage && !normalizeText(ocrText)) {
+    // Chỉ dùng perceptual IMAGE_SIMILAR khi OCR tắt hẳn (synthetic image test); khi OCR bật, không bao giờ ghép nhầm ảnh chat khác chữ cùng giao diện.
+    if (parsedImage && !ocrService?.enabled && !ocrNormText) {
       const exactEmptyOcrMatch = imageHash
         ? recentReports.find(
             (r) =>
@@ -1051,7 +1161,16 @@ function createApp(options = {}) {
       }
     }
 
-    if (simMatchedReport) {
+    const staleSimUnderclassified =
+      simMatchedReport &&
+      localTriage.safetyFloor &&
+      Number(localTriage.minRiskLevel || localTriage.riskLevel) >
+        Number(simMatchedReport.riskLevel || 1);
+    const isSimFallbackRecord = Boolean(
+      simMatchedReport && simMatchedReport.aiEngine === 'LOCAL_FALLBACK'
+    );
+
+    if (simMatchedReport && !staleSimUnderclassified && !isSimFallbackRecord) {
       if (typeof onStage === 'function') {
         onStage(
           'dedup_hit',
@@ -1060,7 +1179,7 @@ function createApp(options = {}) {
         );
       }
       return {
-        analysis: buildAnalysisFromReport(simMatchedReport),
+        analysis: applySafetyFloor(buildAnalysisFromReport(simMatchedReport), localTriage),
         ocrText,
         ocrMeta,
         imageHash,
@@ -1079,12 +1198,13 @@ function createApp(options = {}) {
         isOffTopic: false,
         suspectedInjection: false,
         aiEngine: 'DEDUP_CACHE',
+        localTriage,
         modelUsed: 'dedup-cache',
       };
     }
 
     const cacheKey = computeAnalyzeCacheKey(aiInputText, ocrText, imageHash);
-    const lruHit = getCachedAnalysis(cacheKey);
+    const lruHit = hasShortOrEmptyOcrWithImage || needsVisionFallback ? null : getCachedAnalysis(cacheKey);
     if (lruHit) {
       if (typeof onStage === 'function') {
         onStage('cache_hit', 'Tìm thấy kết quả tức thì từ bộ nhớ đệm SHA-256...', 96);
@@ -1127,7 +1247,7 @@ function createApp(options = {}) {
         throw err;
       }
       const fallbackAnalysis = guardAiAnalysisOutput(
-        buildFallbackAnalysis({ text: aiInputText, ocrText, localTriage })
+        buildFallbackAnalysis({ text: aiInputText, ocrText, triageOverride: localTriage })
       );
       return {
         analysis: fallbackAnalysis,
@@ -1154,19 +1274,107 @@ function createApp(options = {}) {
       };
     }
 
+    const useVisionFallback =
+      needsVisionFallback && typeof aiRunner.analyzeWithVision === 'function';
+
     if (typeof onStage === 'function') {
-      onStage(
-        'scanning',
-        ocrText
-          ? 'Cloud AI đang phân tích văn bản & nội dung OCR (tiết kiệm 100% Token Vision)...'
-          : 'Cloud AI đang phân tích ngữ cảnh, tiếng lóng & 3 mức độ rủi ro...',
-        62
-      );
+      if (useVisionFallback) {
+        onStage(
+          'ocr_vision',
+          'Ảnh tối/chữ nhỏ — AI Vision đang đọc trực tiếp & phân tích trong 1 lượt...',
+          56
+        );
+      } else {
+        onStage(
+          'scanning',
+          ocrText
+            ? 'Cloud AI đang phân tích văn bản & nội dung OCR (tiết kiệm 100% Token Vision)...'
+            : 'Cloud AI đang phân tích ngữ cảnh, tiếng lóng & 3 mức độ rủi ro...',
+          62
+        );
+      }
     }
 
     try {
       let rawAnalysis;
-      if (typeof aiRunner.analyzeStream === 'function' && typeof onPartial === 'function') {
+      if (useVisionFallback) {
+        const visionImg = await prepareImageForVision(parsedImage.buffer);
+        rawAnalysis = await aiRunner.analyzeWithVision({
+          text: aiInputText,
+          ocrText,
+          image: { data: visionImg.data, mimeType: visionImg.mimeType },
+          signal: typeof onPartial === 'function' ? signal : undefined,
+          onPartial: typeof onPartial === 'function' ? onPartial : undefined,
+        });
+        const visionExtracted = sanitizeXssText(rawAnalysis?.extracted_text || '').trim();
+        if (visionExtracted) {
+          const prevQuality = computeOcrGarbageRatio(ocrText);
+          const visionQuality = computeOcrGarbageRatio(visionExtracted);
+          const prevHadLowQuality =
+            Boolean(ocrMeta.lowQuality) ||
+            !ocrText.trim() ||
+            prevQuality.garbageRatio > 0.25 ||
+            Number(ocrMeta.confidence || 0) < 75;
+          const visionIsCleanerOrRicher =
+            visionQuality.garbageRatio < prevQuality.garbageRatio ||
+            visionQuality.meaningfulLength >= prevQuality.meaningfulLength ||
+            visionExtracted.length >= ocrText.length;
+          if (
+            (prevHadLowQuality && visionQuality.garbageRatio <= 0.45) ||
+            visionIsCleanerOrRicher
+          ) {
+            ocrText = visionExtracted;
+            ocrMeta = {
+              ...ocrMeta,
+              garbageRatio: visionQuality.garbageRatio,
+              meaningfulLength: visionQuality.meaningfulLength,
+            };
+          }
+        }
+        ocrMeta = {
+          ...ocrMeta,
+          visionFallbackUsed: true,
+          lowQuality: ocrText.trim().length < 15,
+          engine: `${ocrMeta.engine || 'local-ocr'}+gemini-vision`,
+        };
+        if (rawAnalysis && typeof rawAnalysis === 'object' && 'extracted_text' in rawAnalysis) {
+          delete rawAnalysis.extracted_text;
+        }
+        const visionScan = scanPromptInjection({
+          text: cleanText,
+          studentNote: cleanNote,
+          ocrText,
+        });
+        if (visionScan.blocked) {
+          localGuard.recordBlocked?.('blockedPromptInjection');
+          return {
+            analysis: buildLayer1RefusalAnalysis(),
+            ocrText: '',
+            ocrMeta: { ...ocrMeta, redactedByFirewall: true },
+            imageHash,
+            imagePerceptualHash,
+            imagePhash,
+            forensics,
+            contentHash: '',
+            contentTokens: [],
+            isDuplicate: false,
+            duplicateOfCaseCode: null,
+            duplicateReason: null,
+            similarityScore: 0,
+            cached: false,
+            usedFallback: false,
+            blockedByFirewall: true,
+            isOffTopic: true,
+            suspectedInjection: true,
+            aiEngine: 'LAYER1_GUARD',
+            modelUsed: 'prompt-defense-layer1',
+          };
+        }
+        combinedText = [cleanText, cleanNote, ocrText].filter(Boolean).join('\n').trim();
+        localTriage = detectHeuristicRiskLevel(`${aiInputText}\n${ocrText}`);
+        contentHash = computeContentHash(combinedText, tokenPepper);
+        contentTokens = tokenizeText(combinedText, { pepper: tokenPepper });
+      } else if (typeof aiRunner.analyzeStream === 'function' && typeof onPartial === 'function') {
         rawAnalysis = await aiRunner.analyzeStream({
           text: aiInputText,
           ocrText,
@@ -1184,10 +1392,12 @@ function createApp(options = {}) {
       const rawGuarded = guardAiAnalysisOutput(rawAnalysis);
       const isFlagged = Boolean(rawGuarded.is_off_topic || rawGuarded.suspected_injection);
       const analysis = isFlagged ? rawGuarded : applySafetyFloor(rawGuarded, localTriage);
+      const canStoreCache = !isFlagged && !(parsedImage && ocrService?.enabled && normalizeText(ocrText).length < 20);
       if (isFlagged) {
         localGuard.recordBlocked?.('blockedPromptInjection');
-      } else {
-        setCachedAnalysis(cacheKey, analysis, modelUsed);
+      } else if (canStoreCache) {
+        const finalCacheKey = computeAnalyzeCacheKey(aiInputText, ocrText, imageHash);
+        setCachedAnalysis(finalCacheKey, analysis, modelUsed);
       }
 
       return {
@@ -1218,7 +1428,7 @@ function createApp(options = {}) {
         throw error;
       }
       const fallbackAnalysis = guardAiAnalysisOutput(
-        buildFallbackAnalysis({ text: aiInputText, ocrText, localTriage })
+        buildFallbackAnalysis({ text: aiInputText, ocrText, triageOverride: localTriage })
       );
       return {
         analysis: fallbackAnalysis,
@@ -1262,6 +1472,7 @@ function createApp(options = {}) {
           fontSrc: ["'self'", 'https://fonts.gstatic.com'],
           imgSrc: ["'self'", 'data:', 'blob:'],
           connectSrc: ["'self'"],
+          workerSrc: ["'self'"],
           objectSrc: ["'none'"],
           frameAncestors: ["'self'"],
           baseUri: ["'self'"],
@@ -1322,6 +1533,17 @@ function createApp(options = {}) {
     })(req, res, next);
   });
 
+  // Endpoint keep-alive siêu nhẹ (< 5ms, 0 DB, 0 AI) chống ngủ đông Render — đặt trước compression/body-parser
+  app.get('/healthz', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      status: 'ok',
+      uptime: Math.floor(process.uptime()),
+      nativeCore: Boolean(nativeCore.isNativeLoaded?.()),
+      ocrReady: Boolean(ocrService?.isReady?.() ?? ocrService?.enabled),
+    });
+  });
+
   app.use(
     compression({
       threshold: 512,
@@ -1347,32 +1569,28 @@ function createApp(options = {}) {
     next();
   });
 
-  // Endpoint keep-alive siêu nhẹ (< 5ms, 0 DB, 0 AI) chống ngủ đông Render
-  app.get('/healthz', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    return res.status(200).json({
-      status: 'ok',
-      uptime: Math.floor(process.uptime()),
-      nativeCore: Boolean(nativeCore.isNativeLoaded?.()),
-      ocrReady: Boolean(ocrService?.isReady?.() ?? ocrService?.enabled),
-    });
-  });
+  // Static & Vendor routes (Cache-Control tối ưu SW + CDN)
 
   app.get('/vendor/chart.umd.min.js', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
     res.sendFile(path.join(__dirname, 'node_modules', 'chart.js', 'dist', 'chart.umd.min.js'));
   });
   app.get('/vendor/lucide.min.js', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
     res.sendFile(path.join(__dirname, 'node_modules', 'lucide', 'dist', 'umd', 'lucide.min.js'));
   });
 
   app.use(
     express.static(path.join(__dirname, 'public'), {
       setHeaders: (res, filePath) => {
-        if (String(filePath || '').endsWith('sw.js')) {
+        const lowerPath = String(filePath || '').toLowerCase();
+        if (lowerPath.endsWith('sw.js')) {
           res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           res.setHeader('Service-Worker-Allowed', '/');
-        } else {
+        } else if (lowerPath.endsWith('.html')) {
           res.setHeader('Cache-Control', 'no-cache');
+        } else {
+          res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
         }
       },
     })
@@ -1772,14 +1990,12 @@ function createApp(options = {}) {
     pin,
     pipelineResult,
   }) {
-    const cleanEvidenceImage = await stripEvidenceImageMetadata(
-      parsedImage,
-      evidenceImage,
-      strippedBuffer
-    );
     const tokenId = generateCryptographicToken();
     const tokenHash = computeTokenHash(tokenId, tokenPepper);
-    const pinHash = pin ? await hashPin(pin) : null;
+    const [cleanEvidenceImage, pinHash] = await Promise.all([
+      stripEvidenceImageMetadata(parsedImage, evidenceImage, strippedBuffer),
+      pin ? hashPin(pin) : Promise.resolve(null),
+    ]);
 
     const report = await db.createReport({
       tokenHash,

@@ -9,7 +9,7 @@
     "db:init": "node database.js",
     "build:css": "tailwindcss -i ./src/tailwind-input.css -o ./public/tailwind.css --minify",
     "build:native": "node native_core/build.js",
-    "test": "node --test tests/api.test.js tests/security_and_core.test.js tests/anonymity_and_admin.test.js tests/workflow_vault_leaderboard.test.js tests/ocr_speed_and_features.test.js"
+    "test": "node --test tests/api.test.js tests/security_and_core.test.js tests/anonymity_and_admin.test.js tests/workflow_vault_leaderboard.test.js tests/ocr_speed_and_features.test.js tests/upgrades_regression.test.js"
   },
   "engines": {
     "node": ">=22.0.0"

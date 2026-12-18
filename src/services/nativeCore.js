@@ -732,17 +732,19 @@ async function preprocessImageForOcrFallback(imageBuffer) {
       avgLuminance = rgbMeans.reduce((sum, val) => sum + val, 0) / rgbMeans.length;
     }
   }
-  const darkModeInverted = avgLuminance < 120 || (rawStats.dominant?.r < 40 && avgLuminance < 140);
+  const darkModeInverted =
+    avgLuminance < 128 || (rawStats.dominant?.r < 48 && avgLuminance < 148);
 
   const origWidth = Number(meta.width || 0);
   const origHeight = Number(meta.height || 0);
   const maxOrig = Math.max(origWidth, origHeight, 1);
   let targetWidth = origWidth;
   if (origWidth > 0 && origWidth < 1200) {
-    const scale = Math.min(2, 2200 / maxOrig);
+    const desiredScale = origWidth < 920 ? 2.4 : 2.1;
+    const scale = Math.min(desiredScale, 2600 / maxOrig);
     targetWidth = Math.max(1, Math.round(origWidth * scale));
-  } else if (maxOrig > 2200 && origWidth > 0) {
-    targetWidth = Math.max(1, Math.round((origWidth * 2200) / maxOrig));
+  } else if (maxOrig > 2600 && origWidth > 0) {
+    targetWidth = Math.max(1, Math.round((origWidth * 2600) / maxOrig));
   }
 
   let pipeline = sharp(imageBuffer, { failOn: 'none', limitInputPixels: MAX_IMAGE_PIXELS })
@@ -773,6 +775,63 @@ async function preprocessImageForOcrFallback(imageBuffer) {
       const whiteScore = 0.3 * luma + 0.7 * Math.min(r, g, b);
       gray[i] = Math.max(0, Math.min(255, Math.round(255 - whiteScore)));
     }
+    // P00.05..P99.5 contrast stretch first so canvas (#18191a) snaps to 255 without clipping sparse text
+    const histStretch = new Uint32Array(256);
+    for (let i = 0; i < n; i += 1) histStretch[gray[i]] += 1;
+    const lowCut = Math.max(1, Math.min(250, Math.round(n * 0.0005)));
+    const highCut = Math.max(1, Math.ceil(n * 0.005));
+    let minV = 0;
+    let maxV = 255;
+    for (let v = 0, c = 0; v < 256; v += 1) {
+      c += histStretch[v];
+      if (c >= lowCut) {
+        minV = v;
+        break;
+      }
+    }
+    for (let v = 255, c = 0; v >= 0; v -= 1) {
+      c += histStretch[v];
+      if (c >= highCut) {
+        maxV = v;
+        break;
+      }
+    }
+    const span = maxV - minV;
+    if (span > 10) {
+      for (let i = 0; i < n; i += 1) {
+        gray[i] = Math.max(0, Math.min(255, Math.round(((gray[i] - minV) * 255) / span)));
+      }
+    }
+
+    const histMid = new Uint32Array(256);
+    let midCount = 0;
+    for (let i = 0; i < n; i += 1) {
+      const val = gray[i];
+      if (val >= 158 && val <= 248) {
+        histMid[val] += 1;
+        midCount += 1;
+      }
+    }
+    if (midCount >= Math.ceil(n * 0.025)) {
+      const targetP25 = Math.ceil(midCount * 0.25);
+      let acc = 0;
+      let p25 = 248;
+      for (let v = 158; v <= 248; v += 1) {
+        acc += histMid[v];
+        if (acc >= targetP25) {
+          p25 = v;
+          break;
+        }
+      }
+      const bgCut = Math.max(150, Math.min(238, p25 - 14));
+      for (let i = 0; i < n; i += 1) {
+        const val = gray[i];
+        gray[i] =
+          val >= bgCut
+            ? 255
+            : Math.max(0, Math.min(255, Math.round(Math.pow(val / bgCut, 1.22) * 244)));
+      }
+    }
   } else {
     for (let i = 0; i < n; i += 1) {
       gray[i] = Math.max(
@@ -783,10 +842,45 @@ async function preprocessImageForOcrFallback(imageBuffer) {
         )
       );
     }
+    const histLight = new Uint32Array(256);
+    for (let i = 0; i < n; i += 1) histLight[gray[i]] += 1;
+    const lowCutP1 = Math.max(1, Math.ceil(n * 0.01));
+    const lowCutSparse = Math.max(1, Math.min(250, Math.round(n * 0.0005)));
+    const highCut = Math.max(1, Math.ceil(n * 0.01));
+    let minV = 0;
+    let maxV = 255;
+    for (let v = 0, c = 0; v < 256; v += 1) {
+      c += histLight[v];
+      if (c >= lowCutP1) {
+        minV = v;
+        break;
+      }
+    }
+    if (minV > 75) {
+      for (let v = 0, c = 0; v < 256; v += 1) {
+        c += histLight[v];
+        if (c >= lowCutSparse) {
+          minV = v;
+          break;
+        }
+      }
+    }
+    for (let v = 255, c = 0; v >= 0; v -= 1) {
+      c += histLight[v];
+      if (c >= highCut) {
+        maxV = v;
+        break;
+      }
+    }
+    const span = maxV - minV;
+    if (span > 10) {
+      for (let i = 0; i < n; i += 1) {
+        gray[i] = Math.max(0, Math.min(255, Math.round(((gray[i] - minV) * 255) / span)));
+      }
+    }
   }
 
   const processedBuffer = await sharp(gray, { raw: { width: gw, height: gh, channels: 1 } })
-    .normalize()
     .extend({ top: 16, bottom: 16, left: 16, right: 16, background: '#ffffff' })
     .png({ compressionLevel: 6 })
     .toBuffer();
@@ -1172,7 +1266,39 @@ const FALLBACK_L3_SELFHARM = [
 const FALLBACK_L3_VIOLENCE = [
   ['danh hoi dong', false],
   ['chan danh', true],
+  ['chan duong', true],
+  ['chan cong truong', false],
+  ['t dap m', true],
+  ['t dap mo', true],
+  ['t dap mo do', false],
+  ['tao dap', true],
+  ['tao dap mo', true],
+  ['dap m', true],
+  ['dap mo do', false],
+  ['dap may', true],
+  ['dap chet', true],
+  ['dap nat', true],
+  ['dap m o do', false],
+  ['ra cong truong biet tay', false],
+  ['biet tay tao', true],
+  ['biet tay t', true],
+  ['t danh m', true],
+  ['tao danh', true],
+  ['danh m', true],
+  ['danh may', true],
+  ['danh chet', true],
+  ['bi danh', true],
+  ['bi dap', true],
+  ['tra gia', true],
+  ['xu may', true],
+  ['xu dep', true],
+  ['an don', true],
+  ['hanh hung', true],
+  ['bop co', true],
+  ['dam chet', true],
+  ['chem may', true],
   ['doa giet', false],
+  ['giet m', true],
   ['giet may', true],
   ['giet chet', true],
   ['de doa tinh mang', false],

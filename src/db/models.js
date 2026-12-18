@@ -502,7 +502,10 @@ reportSchema.index(
   { unique: true, partialFilterExpression: { tokenHash: { $type: 'string' } } }
 );
 reportSchema.index({ riskLevel: -1, createdAt: -1 });
+reportSchema.index({ status: 1, createdAt: -1 });
 reportSchema.index({ status: 1, riskLevel: -1, createdAt: -1 });
+reportSchema.index({ imageHash: 1, createdAt: -1 });
+reportSchema.index({ contentHash: 1, createdAt: -1 });
 reportSchema.index({ assignedCounselor: 1, status: 1, createdAt: -1 });
 reportSchema.index({ isSealedEvidence: 1, status: 1, riskLevel: -1, createdAt: -1 });
 reportSchema.index({ isSealedEvidence: 1, sealedAt: -1 });
