@@ -186,7 +186,6 @@ const reportSchema = new mongoose.Schema(
     caseCode: {
       type: String,
       required: true,
-      unique: true,
       uppercase: true,
       trim: true,
       match: CASE_CODE_REGEX,
@@ -195,8 +194,6 @@ const reportSchema = new mongoose.Schema(
       type: String,
       required: false,
       default: null,
-      unique: true,
-      sparse: true,
       lowercase: true,
       trim: true,
       validate: {
@@ -496,6 +493,14 @@ const reportSchema = new mongoose.Schema(
   }
 );
 
+reportSchema.index(
+  { caseCode: 1 },
+  { unique: true, partialFilterExpression: { caseCode: { $type: 'string' } } }
+);
+reportSchema.index(
+  { tokenHash: 1 },
+  { unique: true, partialFilterExpression: { tokenHash: { $type: 'string' } } }
+);
 reportSchema.index({ riskLevel: -1, createdAt: -1 });
 reportSchema.index({ status: 1, riskLevel: -1, createdAt: -1 });
 reportSchema.index({ assignedCounselor: 1, status: 1, createdAt: -1 });
@@ -716,7 +721,6 @@ const counselorFeedbackSchema = new mongoose.Schema(
     caseCode: {
       type: String,
       required: true,
-      unique: true,
       uppercase: true,
       trim: true,
       match: CASE_CODE_REGEX,
@@ -774,6 +778,10 @@ const counselorFeedbackSchema = new mongoose.Schema(
   }
 );
 
+counselorFeedbackSchema.index(
+  { caseCode: 1 },
+  { unique: true, partialFilterExpression: { caseCode: { $type: 'string' } } }
+);
 counselorFeedbackSchema.index({ counselorUsername: 1, createdAt: -1 });
 counselorFeedbackSchema.index({ createdAt: -1 });
 

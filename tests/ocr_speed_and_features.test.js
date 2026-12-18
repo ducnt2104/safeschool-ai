@@ -529,4 +529,14 @@ test('Render /healthz < 5ms (Zero DB calls), PWA manifest/sw.js Security & Offli
   assert.match(homeRes.rawText, /href="tel:111"/);
   assert.equal(/<script(?![^>]*src=)/i.test(homeRes.rawText), false, 'No inline script tags allowed');
   assert.equal(/\son[a-z]+\s*=/i.test(homeRes.rawText), false, 'No inline event handlers allowed');
+
+  // Verify ReportModel uses partialFilterExpression so legacy null caseCode/tokenHash docs never trigger E11000
+  const { ReportModel } = require('../src/db/models');
+  const schemaIndexes = ReportModel.schema.indexes();
+  const caseCodeIdx = schemaIndexes.find(([fields]) => fields.caseCode === 1);
+  const tokenHashIdx = schemaIndexes.find(([fields]) => fields.tokenHash === 1);
+  assert.ok(caseCodeIdx && caseCodeIdx[1]?.unique === true);
+  assert.deepEqual(caseCodeIdx[1]?.partialFilterExpression, { caseCode: { $type: 'string' } });
+  assert.ok(tokenHashIdx && tokenHashIdx[1]?.unique === true);
+  assert.deepEqual(tokenHashIdx[1]?.partialFilterExpression, { tokenHash: { $type: 'string' } });
 });

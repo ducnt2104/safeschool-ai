@@ -738,35 +738,107 @@ async function connectMongoDatabase(mongoUri, options = {}) {
     maxPoolSize: options.maxPoolSize || 10,
   });
 
-  // Đảm bảo index tokenHash cho phép nhiều hồ sơ đã shred (tokenHash: null) & migrate trạng thái cũ nếu nâng cấp từ v1/v2
-  try {
-    const existingIndexes = await ReportModel.collection.indexes();
-    const oldTokenIdx = existingIndexes.find(
-      (idx) => idx.key && idx.key.tokenHash === 1 && !idx.sparse
-    );
-    if (oldTokenIdx && oldTokenIdx.name) {
-      await ReportModel.collection.dropIndex(oldTokenIdx.name);
+  // 1) Dọn các index cũ không có partialFilterExpression (tokenId_1, tokenHash_1, caseCode_1)
+  // để tránh lỗi E11000 { caseCode: null } hoặc { tokenHash: null } từ dữ liệu/schema phiên bản cũ.
+  async function dropLegacyReportIndexes() {
+    try {
+      const existingIndexes = await ReportModel.collection.indexes();
+      for (const idx of existingIndexes) {
+        if (!idx || !idx.name || idx.name === '_id_') continue;
+        const keys = Object.keys(idx.key || {});
+        const isSingleCaseCode = keys.length === 1 && idx.key.caseCode === 1;
+        const isSingleTokenHash = keys.length === 1 && idx.key.tokenHash === 1;
+        const isLegacyTokenId = idx.key && idx.key.tokenId === 1;
+        if (
+          isLegacyTokenId ||
+          ((isSingleCaseCode || isSingleTokenHash) && !idx.partialFilterExpression)
+        ) {
+          await ReportModel.collection.dropIndex(idx.name).catch(() => {});
+        }
+      }
+    } catch {
+      // Collection chưa tồn tại khi khởi tạo mới
     }
-  } catch {
-    // Collection chưa tồn tại khi khởi tạo mới
+
+    try {
+      const fbIndexes = await CounselorFeedbackModel.collection.indexes();
+      for (const idx of fbIndexes) {
+        if (!idx || !idx.name || idx.name === '_id_') continue;
+        const keys = Object.keys(idx.key || {});
+        if (keys.length === 1 && idx.key.caseCode === 1 && !idx.partialFilterExpression) {
+          await CounselorFeedbackModel.collection.dropIndex(idx.name).catch(() => {});
+        }
+      }
+    } catch {
+      // Collection chưa tồn tại khi khởi tạo mới
+    }
   }
 
-  await Promise.all([
-    ReportModel.createIndexes(),
-    MessageModel.createIndexes(),
-    UserModel.createIndexes(),
-    AuditLogModel.createIndexes(),
-    CounselorFeedbackModel.createIndexes(),
-  ]);
+  // 2) Cấp caseCode hợp lệ & chuẩn hóa status cho các bản ghi legacy trước khi tạo unique index
+  async function migrateLegacyReportDocuments() {
+    try {
+      const legacyDocs = await ReportModel.collection
+        .find(
+          { $or: [{ caseCode: null }, { caseCode: '' }, { caseCode: { $exists: false } }] },
+          { projection: { _id: 1, createdAt: 1, status: 1 } }
+        )
+        .toArray();
+
+      for (const doc of legacyDocs) {
+        const dt = doc.createdAt ? new Date(doc.createdAt) : new Date();
+        const year = Number.isNaN(dt.getTime()) ? new Date().getUTCFullYear() : dt.getUTCFullYear();
+        let assignedCode = generateCaseCode(year);
+        for (let attempt = 0; attempt < 8; attempt += 1) {
+          const dup = await ReportModel.collection.findOne(
+            { caseCode: assignedCode },
+            { projection: { _id: 1 } }
+          );
+          if (!dup) break;
+          assignedCode = generateCaseCode(year);
+        }
+        const nextStatus = doc.status
+          ? normalizeReportStatus(doc.status, { allowLegacy: true }) || 'NEW'
+          : 'NEW';
+        await ReportModel.collection.updateOne(
+          { _id: doc._id },
+          { $set: { caseCode: assignedCode, status: nextStatus } }
+        );
+      }
+
+      await Promise.all([
+        ReportModel.updateMany({ status: 'pending' }, { $set: { status: 'NEW' } }),
+        ReportModel.updateMany({ status: 'in_progress' }, { $set: { status: 'IN_PROGRESS' } }),
+        ReportModel.updateMany({ status: 'resolved' }, { $set: { status: 'RESOLVED' } }),
+      ]);
+    } catch (err) {
+      console.warn('[MongoDB Migration] Cảnh báo khi chuẩn hóa dữ liệu cũ:', err?.message || err);
+    }
+  }
+
+  await dropLegacyReportIndexes();
+  await migrateLegacyReportDocuments();
+
+  async function ensureModelIndexes() {
+    await Promise.all([
+      ReportModel.createIndexes(),
+      MessageModel.createIndexes(),
+      UserModel.createIndexes(),
+      AuditLogModel.createIndexes(),
+      CounselorFeedbackModel.createIndexes(),
+    ]);
+  }
 
   try {
-    await Promise.all([
-      ReportModel.updateMany({ status: 'pending' }, { $set: { status: 'NEW' } }),
-      ReportModel.updateMany({ status: 'in_progress' }, { $set: { status: 'IN_PROGRESS' } }),
-      ReportModel.updateMany({ status: 'resolved' }, { $set: { status: 'RESOLVED' } }),
-    ]);
-  } catch {
-    // Ignore non-critical legacy migration error
+    await ensureModelIndexes();
+  } catch (indexErr) {
+    // Tự động dọn & tạo lại nếu có IndexOptionsConflict trên DB đã tồn tại từ bản cũ
+    if (indexErr && (indexErr.code === 85 || indexErr.code === 86 || indexErr.code === 11000)) {
+      await dropLegacyReportIndexes();
+      await migrateLegacyReportDocuments();
+      await ensureModelIndexes();
+    } else {
+      throw indexErr;
+    }
   }
 
   async function createUniqueCaseCode() {
