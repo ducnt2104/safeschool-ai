@@ -403,7 +403,7 @@ test('Group 1 (Happy Path): Real Rust native .node active, Quality Gate passes c
     body: { content: 'Thầy đã tiếp nhận hồ sơ của em, em giữ nguyên bằng chứng nhé.' },
   });
   assert.equal(counselorReply.status, 201);
-  assert.equal(counselorReply.data.status, 'in_progress');
+  assert.equal(counselorReply.data.status, 'IN_PROGRESS');
 
   const lookupRes = await ctx.request('/api/student/lookup', {
     method: 'POST',

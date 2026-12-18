@@ -1073,7 +1073,8 @@ textarea:user-invalid {
   border-color: var(--risk-urgent-border);
 }
 
-.status-pill.status-pending {
+.status-pill.status-pending,
+.status-pill.status-new {
   background: #fef3c7;
   color: #92400e;
   border-color: #fcd34d;
@@ -1085,10 +1086,28 @@ textarea:user-invalid {
   border-color: #7dd3fc;
 }
 
+.status-pill.status-waiting_student {
+  background: #ede9fe;
+  color: #5b21b6;
+  border-color: #c4b5fd;
+}
+
 .status-pill.status-resolved {
   background: #d1fae5;
   color: #065f46;
   border-color: #6ee7b7;
+}
+
+.status-pill.status-sealed_archive {
+  background: #e2e8f0;
+  color: #1e293b;
+  border-color: #94a3b8;
+}
+
+.status-pill.status-deleted {
+  background: #ffe4e6;
+  color: #9f1239;
+  border-color: #fda4af;
 }
 
 .grade-pill {
@@ -2451,10 +2470,29 @@ html.dark .status-pill.status-resolved {
 
 html.dark .risk-banner.risk-level-2,
 html.dark .risk-pill.risk-level-2,
-html.dark .status-pill.status-pending {
+html.dark .status-pill.status-pending,
+html.dark .status-pill.status-new {
   background: rgba(245, 158, 11, 0.16);
   border-color: rgba(251, 191, 36, 0.45);
   color: #fcd34d;
+}
+
+html.dark .status-pill.status-waiting_student {
+  background: rgba(139, 92, 246, 0.18);
+  border-color: rgba(167, 139, 250, 0.48);
+  color: #ddd6fe;
+}
+
+html.dark .status-pill.status-sealed_archive {
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(148, 163, 184, 0.45);
+  color: #cbd5e1;
+}
+
+html.dark .status-pill.status-deleted {
+  background: rgba(225, 29, 72, 0.16);
+  border-color: rgba(251, 113, 133, 0.45);
+  color: #fda4af;
 }
 
 html.dark .risk-banner.risk-level-3,
@@ -4590,4 +4628,268 @@ html.dark .gemini-key-row {
 
 .chart-canvas-tall {
   height: 290px;
+}
+
+/* ==================== WORKFLOW, FEEDBACK, LEADERBOARD & VAULT ==================== */
+.thread-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.resolved-action-banner {
+  margin: 12px 0;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: #ecfdf5;
+  border: 1px solid #6ee7b7;
+  color: #064e3b;
+}
+
+html.dark .resolved-action-banner {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(52, 211, 153, 0.4);
+  color: #d1fae5;
+}
+
+.resolved-banner-head {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin-bottom: 10px;
+}
+
+.resolved-banner-head h3 {
+  margin: 0 0 4px;
+  font-size: 0.98rem;
+}
+
+.resolved-banner-head p {
+  margin: 0;
+  font-size: 0.88rem;
+  opacity: 0.92;
+}
+
+.resolved-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.reopen-inline-form {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.reopen-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.star-rating-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.star-btn {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-muted);
+  font-size: 1.35rem;
+  line-height: 1;
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.star-btn.is-selected {
+  color: #f59e0b;
+  border-color: #fbbf24;
+  background: #fef3c7;
+}
+
+html.dark .star-btn.is-selected {
+  background: rgba(245, 158, 11, 0.2);
+}
+
+.star-score-label {
+  margin-left: 6px;
+  font-weight: 700;
+  font-size: 0.92rem;
+}
+
+.criteria-rating-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+}
+
+.privacy-shred-warning {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  background: #fff1f2;
+  border: 1px solid #fda4af;
+  color: #9f1239;
+  font-size: 0.85rem;
+}
+
+html.dark .privacy-shred-warning {
+  background: rgba(225, 29, 72, 0.16);
+  border-color: rgba(251, 113, 133, 0.45);
+  color: #fecdd3;
+}
+
+.confirm-checkbox-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin: 10px 0;
+  font-size: 0.88rem;
+  cursor: pointer;
+}
+
+.delete-proposed-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  background: #ffedd5;
+  color: #9a3412;
+  border: 1px solid #fdba74;
+}
+
+html.dark .delete-proposed-pill {
+  background: rgba(249, 115, 22, 0.18);
+  border-color: rgba(251, 146, 60, 0.5);
+  color: #fed7aa;
+}
+
+.lb-podium-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+
+.lb-podium-card {
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lb-podium-card.is-top-1 {
+  border-color: #f59e0b;
+  background: #fffbeb;
+}
+
+html.dark .lb-podium-card {
+  background: #0f172a;
+  border-color: #334155;
+}
+
+html.dark .lb-podium-card.is-top-1 {
+  border-color: rgba(251, 191, 36, 0.6);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.lb-rank-badge {
+  font-weight: 700;
+  font-size: 0.82rem;
+  color: var(--teal-700);
+}
+
+html.dark .lb-rank-badge {
+  color: #2dd4bf;
+}
+
+.lb-table-wrap {
+  overflow-x: auto;
+  margin: 12px 0;
+}
+
+.lb-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+
+.lb-table th,
+.lb-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+}
+
+.lb-feedbacks-list,
+.vault-cases-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.lb-feedback-item,
+.vault-case-card {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.vault-case-card {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+html.dark .lb-feedback-item,
+html.dark .vault-case-card {
+  background: #0f172a;
+  border-color: #334155;
+}
+
+.integrity-banner {
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  font-weight: 700;
+  margin: 12px 0;
+}
+
+.integrity-banner.is-valid {
+  background: #d1fae5;
+  color: #065f46;
+  border: 1px solid #34d399;
+}
+
+.integrity-banner.is-tampered {
+  background: #ffe4e6;
+  color: #9f1239;
+  border: 1px solid #fb7185;
+}
+
+html.dark .integrity-banner.is-valid {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+}
+
+html.dark .integrity-banner.is-tampered {
+  background: rgba(225, 29, 72, 0.22);
+  color: #fda4af;
 }

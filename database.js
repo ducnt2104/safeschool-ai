@@ -7,22 +7,29 @@ const {
   ALLOWED_GRADES,
   ALLOWED_RISK_LEVELS,
   ALLOWED_STATUSES,
+  SEALED_REASONS,
+  ALLOWED_TIMEFRAMES,
   ALLOWED_USER_ROLES,
   ALLOWED_MESSAGE_ROLES,
   CASE_CODE_REGEX,
   TOKEN_HASH_REGEX,
+  normalizeReportStatus,
   generateCaseCode,
   ReportModel,
   MessageModel,
   UserModel,
   AuditLogModel,
+  CounselorFeedbackModel,
 } = require('./src/db/models');
 const {
   resolveDataEncryptionKey,
+  resolveTokenPepper,
   encryptText,
   decryptText,
   encryptStringArray,
   decryptStringArray,
+  computeEvidenceIntegrityHash,
+  verifyEvidenceIntegrityHash,
 } = require('./src/services/cryptoVault');
 const { hashPassword } = require('./src/services/auth');
 
@@ -92,6 +99,306 @@ function sanitizeRiskHistory(entries) {
   });
 }
 
+function sanitizeStatusHistory(entries) {
+  if (!Array.isArray(entries)) return [];
+  return entries.map((h) => {
+    const obj = typeof h?.toObject === 'function' ? h.toObject() : h;
+    return {
+      id: String(obj._id || obj.id || ''),
+      from: obj.from ? normalizeReportStatus(obj.from, { allowLegacy: true }) || obj.from : null,
+      to: normalizeReportStatus(obj.to, { allowLegacy: true }) || obj.to,
+      changedBy: obj.changedBy || '',
+      reason: obj.reason || '',
+      at: toIsoOrNull(obj.at),
+    };
+  });
+}
+
+function assertReportEditable(doc, { allowAdminDelete = false } = {}) {
+  const normStatus = normalizeReportStatus(doc.status, { allowLegacy: true }) || 'NEW';
+  if (doc.isSealedEvidence || normStatus === 'SEALED_ARCHIVE') {
+    const err = new Error('Hồ sơ đã được niêm phong bằng chứng (Read-Only Sealed Evidence).');
+    err.status = 403;
+    err.code = 'SEALED_EVIDENCE_READ_ONLY';
+    throw err;
+  }
+  if (!allowAdminDelete && normStatus === 'DELETED') {
+    const err = new Error('Hồ sơ đã bị xóa mềm, không thể chỉnh sửa.');
+    err.status = 403;
+    err.code = 'CASE_DELETED_READ_ONLY';
+    throw err;
+  }
+}
+
+function resolveTimeframeCutoff(timeframe, nowDate = new Date()) {
+  const tf = ALLOWED_TIMEFRAMES.includes(timeframe) ? timeframe : 'all';
+  const dayMs = 24 * 3600 * 1000;
+  if (tf === 'week') return new Date(nowDate.getTime() - 7 * dayMs);
+  if (tf === 'month') return new Date(nowDate.getTime() - 30 * dayMs);
+  if (tf === 'semester') return new Date(nowDate.getTime() - 120 * dayMs);
+  return null;
+}
+
+const BAYESIAN_PRIOR_WEIGHT_M = 5;
+const BAYESIAN_PRIOR_MEAN_OFFSET = 3.8;
+const BAYESIAN_PRIOR_COUNT_OFFSET = 3;
+
+function computeLeaderboardFromData({
+  usersList = [],
+  reportDocs = [],
+  feedbackDocs = [],
+  timeframe = 'all',
+  viewerRole = 'COUNSELOR',
+  viewerUsername = null,
+  dek = null,
+  nowDate = new Date(),
+}) {
+  const safeTimeframe = ALLOWED_TIMEFRAMES.includes(timeframe) ? timeframe : 'all';
+  const cutoff = resolveTimeframeCutoff(safeTimeframe, nowDate);
+  const inTimeframe = (dateVal) => {
+    if (!cutoff) return true;
+    if (!dateVal) return false;
+    const ms = new Date(dateVal).getTime();
+    return Number.isFinite(ms) && ms >= cutoff.getTime();
+  };
+
+  const counselorMap = new Map();
+  const ensureCounselor = (username, fullName = null, role = 'COUNSELOR', id = null) => {
+    const clean = String(username || '').trim().toLowerCase();
+    if (!clean) return null;
+    if (!counselorMap.has(clean)) {
+      counselorMap.set(clean, {
+        counselorId: id ? String(id) : null,
+        username: clean,
+        fullName: fullName || clean,
+        role,
+        resolvedCount: 0,
+        feedbackCount: 0,
+        ratingSum: 0,
+        speedSum: 0,
+        empathySum: 0,
+        helpfulnessSum: 0,
+        satisfiedCount: 0,
+        responseSumMinutes: 0,
+        responseCount: 0,
+        feedbackItems: [],
+      });
+    } else {
+      const entry = counselorMap.get(clean);
+      if (id && !entry.counselorId) entry.counselorId = String(id);
+      if (fullName && entry.fullName === clean) entry.fullName = fullName;
+    }
+    return counselorMap.get(clean);
+  };
+
+  for (const u of usersList) {
+    if (u.isActive !== false) {
+      ensureCounselor(u.username, u.fullName, u.role, u.id || u._id);
+    }
+  }
+
+  const reportByCaseCode = new Map();
+  for (const r of reportDocs) {
+    reportByCaseCode.set(r.caseCode, r);
+    const normStatus = normalizeReportStatus(r.status, { allowLegacy: true }) || 'NEW';
+    const isCompleted =
+      normStatus === 'RESOLVED' ||
+      normStatus === 'SEALED_ARCHIVE' ||
+      r.sealedReason === 'STUDENT_RATED_AND_CLOSED';
+    if (isCompleted && r.assignedCounselor) {
+      const completionDate = r.resolvedAt || r.sealedAt || r.updatedAt || r.createdAt;
+      if (inTimeframe(completionDate)) {
+        const entry = ensureCounselor(r.assignedCounselor, r.assignedCounselorName);
+        if (entry) {
+          entry.resolvedCount += 1;
+        }
+      }
+    }
+  }
+
+  const filteredFeedbacks = feedbackDocs.filter((f) => inTimeframe(f.createdAt));
+  let globalRatingSum = 0;
+  let globalRatingCount = 0;
+  let globalSatisfiedCount = 0;
+
+  const recentFeedbacks = [];
+  const isSuperAdmin = viewerRole === 'SUPER_ADMIN';
+  const cleanViewer = String(viewerUsername || '').trim().toLowerCase();
+
+  for (const f of filteredFeedbacks) {
+    const ratingVal = Number(f.rating || 0);
+    globalRatingSum += ratingVal;
+    globalRatingCount += 1;
+    if (ratingVal >= 4) globalSatisfiedCount += 1;
+
+    const assignedKey = f.counselorUsername
+      ? String(f.counselorUsername).trim().toLowerCase()
+      : 'unassigned';
+    const entry =
+      assignedKey !== 'unassigned'
+        ? ensureCounselor(assignedKey, f.counselorName, 'COUNSELOR', f.counselorId)
+        : null;
+
+    const speed = Number(f.criteria?.speed || ratingVal || 5);
+    const empathy = Number(f.criteria?.empathy || ratingVal || 5);
+    const helpfulness = Number(f.criteria?.helpfulness || ratingVal || 5);
+    const respMins =
+      f.responseTimeMinutes !== null && f.responseTimeMinutes !== undefined
+        ? Number(f.responseTimeMinutes)
+        : null;
+
+    if (entry) {
+      entry.feedbackCount += 1;
+      entry.ratingSum += ratingVal;
+      entry.speedSum += speed;
+      entry.empathySum += empathy;
+      entry.helpfulnessSum += helpfulness;
+      if (ratingVal >= 4) entry.satisfiedCount += 1;
+      if (respMins !== null && Number.isFinite(respMins)) {
+        entry.responseSumMinutes += respMins;
+        entry.responseCount += 1;
+      }
+    } else if (f.counselorId) {
+      // Fallback matching by userId if username missing
+      for (const cEntry of counselorMap.values()) {
+        if (cEntry.counselorId === String(f.counselorId)) {
+          cEntry.feedbackCount += 1;
+          cEntry.ratingSum += ratingVal;
+          cEntry.speedSum += speed;
+          cEntry.empathySum += empathy;
+          cEntry.helpfulnessSum += helpfulness;
+          if (ratingVal >= 4) cEntry.satisfiedCount += 1;
+          if (respMins !== null && Number.isFinite(respMins)) {
+            cEntry.responseSumMinutes += respMins;
+            cEntry.responseCount += 1;
+          }
+          break;
+        }
+      }
+    }
+
+    const canSeeComment = isSuperAdmin || (cleanViewer && assignedKey === cleanViewer);
+    const decryptedComment =
+      canSeeComment && f.commentEncrypted
+        ? safeDecrypt(f.commentEncrypted, dek, f.caseCode)
+        : '';
+
+    const fbItem = {
+      id: String(f._id || f.id || ''),
+      caseCode: f.caseCode,
+      counselorId: f.counselorId || null,
+      counselorUsername: assignedKey !== 'unassigned' ? assignedKey : null,
+      counselorName: entry?.fullName || f.counselorName || 'Tổ tư vấn',
+      rating: ratingVal,
+      criteria: { speed, empathy, helpfulness },
+      comment: decryptedComment,
+      commentRedacted: !canSeeComment,
+      responseTimeMinutes: respMins,
+      createdAt: toIsoOrNull(f.createdAt),
+    };
+
+    if (canSeeComment) {
+      recentFeedbacks.push(fbItem);
+      if (entry && decryptedComment) {
+        entry.feedbackItems.push(fbItem);
+      }
+    }
+  }
+
+  // Fallback SLA response time from handled reports if feedback lacked responseTimeMinutes
+  for (const r of reportDocs) {
+    if (!r.assignedCounselor || !r.firstCounselorReplyAt || !r.createdAt) continue;
+    const entry = counselorMap.get(String(r.assignedCounselor).trim().toLowerCase());
+    if (!entry || entry.responseCount > 0) continue;
+    if (!inTimeframe(r.firstCounselorReplyAt)) continue;
+    const diffMins =
+      (new Date(r.firstCounselorReplyAt).getTime() - new Date(r.createdAt).getTime()) / 60000;
+    if (Number.isFinite(diffMins) && diffMins >= 0) {
+      entry.responseSumMinutes += diffMins;
+      entry.responseCount += 1;
+    }
+  }
+
+  const rawMeanC = globalRatingCount > 0 ? globalRatingSum / globalRatingCount : 4.0;
+  // Bayesian damped global mean so extreme high scores don't invert ordering on small samples
+  const effectiveGlobalMeanC =
+    globalRatingCount > 0
+      ? (globalRatingSum + BAYESIAN_PRIOR_COUNT_OFFSET * BAYESIAN_PRIOR_MEAN_OFFSET) /
+        (globalRatingCount + BAYESIAN_PRIOR_COUNT_OFFSET)
+      : 4.0;
+
+  const ranked = Array.from(counselorMap.values())
+    .map((entry) => {
+      const v = entry.feedbackCount;
+      const rAvg = v > 0 ? entry.ratingSum / v : 0;
+      const bayesianScore =
+        v > 0
+          ? (v / (v + BAYESIAN_PRIOR_WEIGHT_M)) * rAvg +
+            (BAYESIAN_PRIOR_WEIGHT_M / (v + BAYESIAN_PRIOR_WEIGHT_M)) * effectiveGlobalMeanC
+          : 0;
+      const avgResponseMinutes =
+        entry.responseCount > 0
+          ? Number((entry.responseSumMinutes / entry.responseCount).toFixed(1))
+          : 0;
+      const satisfactionRatePct =
+        v > 0 ? Number(((entry.satisfiedCount / v) * 100).toFixed(1)) : 0;
+
+      return {
+        counselorId: entry.counselorId,
+        username: entry.username,
+        fullName: entry.fullName,
+        role: entry.role,
+        resolvedCount: entry.resolvedCount,
+        feedbackCount: v,
+        avgRating: Number(rAvg.toFixed(2)),
+        bayesianScore: Number(bayesianScore.toFixed(3)),
+        avgResponseMinutes,
+        satisfactionRatePct,
+        criteriaAvg: {
+          speed: v > 0 ? Number((entry.speedSum / v).toFixed(2)) : 0,
+          empathy: v > 0 ? Number((entry.empathySum / v).toFixed(2)) : 0,
+          helpfulness: v > 0 ? Number((entry.helpfulnessSum / v).toFixed(2)) : 0,
+        },
+        recentComments: entry.feedbackItems
+          .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+          .slice(0, 5),
+      };
+    })
+    .sort((a, b) => {
+      const aHasFb = a.feedbackCount > 0 ? 1 : 0;
+      const bHasFb = b.feedbackCount > 0 ? 1 : 0;
+      if (bHasFb !== aHasFb) return bHasFb - aHasFb;
+      if (b.bayesianScore !== a.bayesianScore) return b.bayesianScore - a.bayesianScore;
+      if (b.resolvedCount !== a.resolvedCount) return b.resolvedCount - a.resolvedCount;
+      if (a.avgResponseMinutes !== b.avgResponseMinutes) {
+        return a.avgResponseMinutes - b.avgResponseMinutes;
+      }
+      return a.username.localeCompare(b.username);
+    })
+    .map((item, idx) => ({
+      rank: idx + 1,
+      ...item,
+    }));
+
+  recentFeedbacks.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+
+  return {
+    timeframe: safeTimeframe,
+    leaderboard: ranked,
+    recentFeedbacks,
+    meta: {
+      priorWeightM: BAYESIAN_PRIOR_WEIGHT_M,
+      rawGlobalMeanC: Number(rawMeanC.toFixed(3)),
+      effectiveGlobalMeanC: Number(effectiveGlobalMeanC.toFixed(3)),
+      totalFeedbacks: globalRatingCount,
+      overallSatisfactionPct:
+        globalRatingCount > 0
+          ? Number(((globalSatisfiedCount / globalRatingCount) * 100).toFixed(1))
+          : 0,
+    },
+  };
+}
+
 function sanitizeReport(
   doc,
   { includeImage = true, includeInternalNotes = true, dek = null } = {}
@@ -138,13 +445,30 @@ function sanitizeReport(
     isChatLocked: Boolean(obj.isChatLocked),
     lockedBy: obj.lockedBy || null,
     lockedReason: obj.lockedReason || '',
-    status: obj.status || 'pending',
+    status: normalizeReportStatus(obj.status, { allowLegacy: true }) || 'NEW',
+    statusHistory: sanitizeStatusHistory(obj.statusHistory),
     assignedCounselor: obj.assignedCounselor || null,
     assignedCounselorName: obj.assignedCounselorName || null,
     assignedAt: toIsoOrNull(obj.assignedAt),
     firstCounselorReplyAt: toIsoOrNull(obj.firstCounselorReplyAt),
     resolvedAt: toIsoOrNull(obj.resolvedAt),
     riskHistory: sanitizeRiskHistory(obj.riskHistory),
+    isPublicLookupRevoked: Boolean(obj.isPublicLookupRevoked),
+    revokedAt: toIsoOrNull(obj.revokedAt),
+    isSealedEvidence: Boolean(obj.isSealedEvidence),
+    sealedAt: toIsoOrNull(obj.sealedAt),
+    sealedReason: obj.sealedReason || null,
+    evidenceIntegrityHash: obj.evidenceIntegrityHash || null,
+    deleteProposed: Boolean(obj.deleteProposed),
+    deleteProposedBy: obj.deleteProposedBy || null,
+    deleteProposedReason: obj.deleteProposedReason || '',
+    deleteProposedAt: toIsoOrNull(obj.deleteProposedAt),
+    deletedAt: toIsoOrNull(obj.deletedAt),
+    deletedBy: obj.deletedBy || null,
+    deletedReason: obj.deletedReason || '',
+    studentRated: Boolean(obj.studentRated),
+    ratingScore:
+      obj.ratingScore !== undefined && obj.ratingScore !== null ? Number(obj.ratingScore) : null,
     createdAt: toIsoOrNull(obj.createdAt),
     updatedAt: toIsoOrNull(obj.updatedAt),
   };
@@ -157,10 +481,24 @@ function sanitizeReport(
 
 /**
  * Lọc nghiêm ngặt DTO trả cho Học sinh (tra cứu bằng Token):
- * TUYỆT ĐỐI KHÔNG trả tokenId, tokenHash, pinHash, internalNotes, assignedCounselor, riskHistory, forensicsReasons.
+ * TUYỆT ĐỐI KHÔNG trả tokenId, tokenHash, pinHash, internalNotes, assignedCounselor, riskHistory, forensicsReasons,
+ * evidenceIntegrityHash, deleteProposed*, hay username tư vấn viên.
  */
 function sanitizeReportForStudent(report) {
   if (!report) return null;
+  const safeTimeline = Array.isArray(report.statusHistory)
+    ? report.statusHistory.map((h) => ({
+        from: h.from || null,
+        to: h.to,
+        actorLabel:
+          h.changedBy === 'STUDENT'
+            ? 'Học sinh'
+            : h.changedBy === 'SYSTEM'
+              ? 'Hệ thống'
+              : 'Tổ tư vấn',
+        at: h.at,
+      }))
+    : [];
   return {
     caseCode: report.caseCode,
     hasPin: Boolean(report.hasPin),
@@ -185,7 +523,9 @@ function sanitizeReportForStudent(report) {
     tags: Array.isArray(report.tags) ? report.tags : [],
     isChatLocked: Boolean(report.isChatLocked),
     lockedReason: report.isChatLocked ? report.lockedReason || '' : '',
-    status: report.status || 'pending',
+    status: normalizeReportStatus(report.status, { allowLegacy: true }) || 'NEW',
+    statusHistory: safeTimeline,
+    studentRated: Boolean(report.studentRated),
     createdAt: report.createdAt,
     updatedAt: report.updatedAt,
   };
@@ -264,7 +604,14 @@ function getUtcMonthKey(dateObj) {
 }
 
 function computeExpandedAnalyticsFromDocs(reportDocs, totalMessages, nowDate = new Date()) {
-  const byStatus = { pending: 0, in_progress: 0, resolved: 0 };
+  const byStatus = {
+    NEW: 0,
+    IN_PROGRESS: 0,
+    WAITING_STUDENT: 0,
+    RESOLVED: 0,
+    SEALED_ARCHIVE: 0,
+    DELETED: 0,
+  };
   const byRisk = { 1: 0, 2: 0, 3: 0 };
   const catCounts = new Map();
   const tagCounts = new Map();
@@ -290,7 +637,8 @@ function computeExpandedAnalyticsFromDocs(reportDocs, totalMessages, nowDate = n
   }
 
   for (const r of reportDocs) {
-    if (Object.hasOwn(byStatus, r.status)) byStatus[r.status] += 1;
+    const normStatus = normalizeReportStatus(r.status, { allowLegacy: true }) || 'NEW';
+    if (Object.hasOwn(byStatus, normStatus)) byStatus[normStatus] += 1;
     const riskKey = String(r.riskLevel);
     if (Object.hasOwn(byRisk, riskKey)) byRisk[riskKey] += 1;
     if (r.category) {
@@ -301,7 +649,10 @@ function computeExpandedAnalyticsFromDocs(reportDocs, totalMessages, nowDate = n
         if (tag) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
       }
     }
-    if (Number(r.riskLevel) === 3 && r.status !== 'resolved') {
+    if (
+      Number(r.riskLevel) === 3 &&
+      !['RESOLVED', 'SEALED_ARCHIVE', 'DELETED'].includes(normStatus)
+    ) {
       urgentActiveCount += 1;
     }
     if (r.isDuplicate) duplicateCount += 1;
@@ -343,12 +694,18 @@ function computeExpandedAnalyticsFromDocs(reportDocs, totalMessages, nowDate = n
     .map(([tag, count]) => ({ tag, count }))
     .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
 
-  const resolvedRatePct = total > 0 ? Number(((byStatus.resolved / total) * 100).toFixed(1)) : 0;
+  const nonDeletedTotal = Math.max(0, total - byStatus.DELETED);
+  const completedCount = byStatus.RESOLVED + byStatus.SEALED_ARCHIVE;
+  const resolvedRatePct =
+    nonDeletedTotal > 0 ? Number(((completedCount / nonDeletedTotal) * 100).toFixed(1)) : 0;
   const avgResponseMinutes =
     responseCount > 0 ? Number((responseSumMs / responseCount / 60000).toFixed(1)) : 0;
 
   return {
     total,
+    activeTotal: Math.max(0, total - byStatus.SEALED_ARCHIVE - byStatus.DELETED),
+    sealedCount: byStatus.SEALED_ARCHIVE,
+    deletedCount: byStatus.DELETED,
     totalMessages: Number(totalMessages || 0),
     urgentActiveCount,
     duplicateCount,
@@ -372,18 +729,43 @@ async function connectMongoDatabase(mongoUri, options = {}) {
   }
 
   const dek = resolveDataEncryptionKey(options.dataEncryptionKey);
+  const pepper = resolveTokenPepper(options.tokenPepper);
 
   await mongoose.connect(uri, {
     serverSelectionTimeoutMS: options.serverSelectionTimeoutMS || 8000,
     maxPoolSize: options.maxPoolSize || 10,
   });
 
+  // Đảm bảo index tokenHash cho phép nhiều hồ sơ đã shred (tokenHash: null) & migrate trạng thái cũ nếu nâng cấp từ v1/v2
+  try {
+    const existingIndexes = await ReportModel.collection.indexes();
+    const oldTokenIdx = existingIndexes.find(
+      (idx) => idx.key && idx.key.tokenHash === 1 && !idx.sparse
+    );
+    if (oldTokenIdx && oldTokenIdx.name) {
+      await ReportModel.collection.dropIndex(oldTokenIdx.name);
+    }
+  } catch {
+    // Collection chưa tồn tại khi khởi tạo mới
+  }
+
   await Promise.all([
     ReportModel.createIndexes(),
     MessageModel.createIndexes(),
     UserModel.createIndexes(),
     AuditLogModel.createIndexes(),
+    CounselorFeedbackModel.createIndexes(),
   ]);
+
+  try {
+    await Promise.all([
+      ReportModel.updateMany({ status: 'pending' }, { $set: { status: 'NEW' } }),
+      ReportModel.updateMany({ status: 'in_progress' }, { $set: { status: 'IN_PROGRESS' } }),
+      ReportModel.updateMany({ status: 'resolved' }, { $set: { status: 'RESOLVED' } }),
+    ]);
+  } catch {
+    // Ignore non-critical legacy migration error
+  }
 
   async function createUniqueCaseCode() {
     for (let attempt = 0; attempt < 16; attempt += 1) {
@@ -452,7 +834,20 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         confidenceScore: Math.round(Number(payload.confidenceScore || 85)),
         tags: Array.isArray(payload.tags) ? payload.tags : [],
         isChatLocked: false,
-        status: 'pending',
+        status: 'NEW',
+        statusHistory: [
+          {
+            from: null,
+            to: 'NEW',
+            changedBy: 'STUDENT',
+            reason: 'Tiếp nhận báo cáo ban đầu',
+            at: new Date(),
+          },
+        ],
+        isPublicLookupRevoked: false,
+        isSealedEvidence: false,
+        deleteProposed: false,
+        studentRated: false,
       });
 
       const seedMessages = [];
@@ -487,6 +882,15 @@ async function connectMongoDatabase(mongoUri, options = {}) {
       if (!TOKEN_HASH_REGEX.test(tokenHash)) return null;
       const reportDoc = await ReportModel.findOne({ tokenHash }).lean();
       if (!reportDoc) return null;
+      const normStatus = normalizeReportStatus(reportDoc.status, { allowLegacy: true }) || 'NEW';
+      if (
+        reportDoc.isPublicLookupRevoked ||
+        reportDoc.isSealedEvidence ||
+        normStatus === 'SEALED_ARCHIVE' ||
+        normStatus === 'DELETED'
+      ) {
+        return null;
+      }
 
       let messages = [];
       if (includeMessages) {
@@ -542,6 +946,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
 
       const report = await ReportModel.findOne({ caseCode });
       if (!report) return null;
+      assertReportEditable(report);
 
       const trimmedContent = String(content || '').trim();
       const msgDoc = await MessageModel.create({
@@ -552,9 +957,28 @@ async function connectMongoDatabase(mongoUri, options = {}) {
       });
 
       const now = new Date();
+      const currentStatus = normalizeReportStatus(report.status, { allowLegacy: true }) || 'NEW';
       if (senderRole === 'COUNSELOR') {
-        if (report.status === 'pending') {
-          report.status = 'in_progress';
+        if (optionsArg.markWaitingStudent && currentStatus !== 'RESOLVED') {
+          if (currentStatus !== 'WAITING_STUDENT') {
+            report.statusHistory.push({
+              from: currentStatus,
+              to: 'WAITING_STUDENT',
+              changedBy: optionsArg.counselorUsername || 'COUNSELOR',
+              reason: 'Tư vấn viên đã phản hồi, chờ học sinh trả lời',
+              at: now,
+            });
+          }
+          report.status = 'WAITING_STUDENT';
+        } else if (currentStatus === 'NEW') {
+          report.status = 'IN_PROGRESS';
+          report.statusHistory.push({
+            from: 'NEW',
+            to: 'IN_PROGRESS',
+            changedBy: optionsArg.counselorUsername || 'COUNSELOR',
+            reason: 'Tư vấn viên phản hồi hỗ trợ',
+            at: now,
+          });
         }
         if (!report.assignedCounselor && optionsArg.counselorUsername) {
           report.assignedCounselor = optionsArg.counselorUsername;
@@ -565,6 +989,16 @@ async function connectMongoDatabase(mongoUri, options = {}) {
           report.firstCounselorReplyAt = now;
         }
         await report.save();
+      } else if (senderRole === 'STUDENT' && currentStatus === 'WAITING_STUDENT') {
+        report.status = 'IN_PROGRESS';
+        report.statusHistory.push({
+          from: 'WAITING_STUDENT',
+          to: 'IN_PROGRESS',
+          changedBy: 'STUDENT',
+          reason: 'Học sinh đã gửi phản hồi mới',
+          at: now,
+        });
+        await report.save();
       } else {
         await ReportModel.updateOne({ caseCode }, { $set: { updatedAt: now } });
       }
@@ -572,29 +1006,54 @@ async function connectMongoDatabase(mongoUri, options = {}) {
       const updatedReport = await ReportModel.findOne({ caseCode }).lean();
       return {
         message: sanitizeMessage(msgDoc, { dek, caseCode }),
-        status: updatedReport.status,
+        status: normalizeReportStatus(updatedReport.status, { allowLegacy: true }) || 'NEW',
         assignedCounselor: updatedReport.assignedCounselor || null,
+        assignedCounselorName: updatedReport.assignedCounselorName || null,
         updatedAt: toIsoOrNull(updatedReport.updatedAt),
       };
     },
 
-    async updateReportStatus(rawCaseCode, newStatus, counselorUsername = null, counselorName = null) {
+    async updateReportStatus(
+      rawCaseCode,
+      rawNewStatus,
+      counselorUsername = null,
+      counselorName = null,
+      { reason = '', allowSystemTransitions = false } = {}
+    ) {
       const caseCode = String(rawCaseCode || '').trim().toUpperCase();
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
-      if (!ALLOWED_STATUSES.includes(newStatus)) {
-        throw new Error('Trạng thái xử lý không hợp lệ.');
+      const newStatus = normalizeReportStatus(rawNewStatus, { allowLegacy: false });
+      if (!newStatus || (!allowSystemTransitions && (newStatus === 'SEALED_ARCHIVE' || newStatus === 'DELETED'))) {
+        const err = new Error(
+          'Trạng thái xử lý không hợp lệ (chỉ chuyển trực tiếp giữa NEW, IN_PROGRESS, WAITING_STUDENT, RESOLVED).'
+        );
+        err.status = 400;
+        err.code = 'INVALID_STATUS';
+        throw err;
       }
       const existing = await ReportModel.findOne({ caseCode });
       if (!existing) return null;
+      assertReportEditable(existing);
 
+      const prevStatus = normalizeReportStatus(existing.status, { allowLegacy: true }) || 'NEW';
+      const now = new Date();
       existing.status = newStatus;
-      if (counselorUsername && newStatus !== 'pending' && !existing.assignedCounselor) {
+      if (prevStatus !== newStatus || reason) {
+        existing.statusHistory.push({
+          from: prevStatus,
+          to: newStatus,
+          changedBy: counselorUsername || 'SYSTEM',
+          reason: String(reason || '').trim(),
+          at: now,
+        });
+      }
+      if (counselorUsername && newStatus !== 'NEW' && !existing.assignedCounselor) {
         existing.assignedCounselor = counselorUsername;
         existing.assignedCounselorName = counselorName || counselorUsername;
-        existing.assignedAt = existing.assignedAt || new Date();
+        existing.assignedAt = existing.assignedAt || now;
       }
-      if (newStatus === 'resolved') {
-        existing.resolvedAt = existing.resolvedAt || new Date();
+      if (newStatus === 'RESOLVED') {
+        existing.resolvedAt = existing.resolvedAt || now;
       } else {
         existing.resolvedAt = null;
       }
@@ -607,6 +1066,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
       const report = await ReportModel.findOne({ caseCode });
       if (!report) return null;
+      assertReportEditable(report);
 
       if (report.assignedCounselor && report.assignedCounselor !== username) {
         const err = new Error('Hồ sơ này đã được tư vấn viên khác tiếp nhận xử lý.');
@@ -615,27 +1075,46 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         throw err;
       }
 
+      const prevStatus = normalizeReportStatus(report.status, { allowLegacy: true }) || 'NEW';
+      const now = new Date();
       report.assignedCounselor = username;
       report.assignedCounselorName = fullName || username;
-      report.assignedAt = report.assignedAt || new Date();
-      if (report.status === 'pending') {
-        report.status = 'in_progress';
+      report.assignedAt = report.assignedAt || now;
+      if (prevStatus === 'NEW') {
+        report.status = 'IN_PROGRESS';
+        report.statusHistory.push({
+          from: 'NEW',
+          to: 'IN_PROGRESS',
+          changedBy: username || 'COUNSELOR',
+          reason: 'Tư vấn viên nhận xử lý ca',
+          at: now,
+        });
       }
       await report.save();
       return sanitizeReport(report, { dek });
     },
 
-    async assignCase(rawCaseCode, { counselorUsername, counselorName } = {}) {
+    async assignCase(rawCaseCode, { counselorUsername, counselorName, assignedBy = 'SUPER_ADMIN' } = {}) {
       const caseCode = String(rawCaseCode || '').trim().toUpperCase();
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
       const report = await ReportModel.findOne({ caseCode });
       if (!report) return null;
+      assertReportEditable(report);
 
+      const prevStatus = normalizeReportStatus(report.status, { allowLegacy: true }) || 'NEW';
+      const now = new Date();
       report.assignedCounselor = counselorUsername || null;
       report.assignedCounselorName = counselorName || counselorUsername || null;
-      report.assignedAt = counselorUsername ? new Date() : null;
-      if (counselorUsername && report.status === 'pending') {
-        report.status = 'in_progress';
+      report.assignedAt = counselorUsername ? now : null;
+      if (counselorUsername && prevStatus === 'NEW') {
+        report.status = 'IN_PROGRESS';
+        report.statusHistory.push({
+          from: 'NEW',
+          to: 'IN_PROGRESS',
+          changedBy: assignedBy || 'SUPER_ADMIN',
+          reason: `Phân công xử lý cho ${counselorUsername}`,
+          at: now,
+        });
       }
       await report.save();
       return sanitizeReport(report, { dek });
@@ -646,6 +1125,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
       const report = await ReportModel.findOne({ caseCode });
       if (!report) return null;
+      assertReportEditable(report);
 
       const encryptedContent = encryptText(String(content || '').trim(), dek, caseCode);
       report.internalNotes.push({
@@ -678,6 +1158,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
 
       const report = await ReportModel.findOne({ caseCode });
       if (!report) return null;
+      assertReportEditable(report);
 
       const prevLevel = Number(report.riskLevel);
       report.riskHistory.push({
@@ -696,39 +1177,42 @@ async function connectMongoDatabase(mongoUri, options = {}) {
     async updateCaseTags(rawCaseCode, tags) {
       const caseCode = String(rawCaseCode || '').trim().toUpperCase();
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      const existing = await ReportModel.findOne({ caseCode });
+      if (!existing) return null;
+      assertReportEditable(existing);
       const uniqueTags = Array.from(
         new Set((Array.isArray(tags) ? tags : []).map((t) => String(t).trim()).filter(Boolean))
       );
-      const updated = await ReportModel.findOneAndUpdate(
-        { caseCode },
-        { $set: { tags: uniqueTags } },
-        { returnDocument: 'after' }
-      ).lean();
-      return updated ? sanitizeReport(updated, { dek }) : null;
+      existing.tags = uniqueTags;
+      await existing.save();
+      return sanitizeReport(existing, { dek });
     },
 
     async setCaseChatLock(rawCaseCode, { isChatLocked, lockedBy = null, lockedReason = '' } = {}) {
       const caseCode = String(rawCaseCode || '').trim().toUpperCase();
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      const existing = await ReportModel.findOne({ caseCode });
+      if (!existing) return null;
+      assertReportEditable(existing);
       const lockState = Boolean(isChatLocked);
-      const updated = await ReportModel.findOneAndUpdate(
-        { caseCode },
-        {
-          $set: {
-            isChatLocked: lockState,
-            lockedBy: lockState ? lockedBy : null,
-            lockedReason: lockState ? String(lockedReason || '').trim() : '',
-          },
-        },
-        { returnDocument: 'after' }
-      ).lean();
-      return updated ? sanitizeReport(updated, { dek }) : null;
+      existing.isChatLocked = lockState;
+      existing.lockedBy = lockState ? lockedBy : null;
+      existing.lockedReason = lockState ? String(lockedReason || '').trim() : '';
+      await existing.save();
+      return sanitizeReport(existing, { dek });
     },
 
     async listReportsPrioritized({ status, riskLevel } = {}) {
-      const match = {};
-      if (status && ALLOWED_STATUSES.includes(String(status).toLowerCase())) {
-        match.status = String(status).toLowerCase();
+      const match = {
+        isSealedEvidence: { $ne: true },
+        status: { $nin: ['SEALED_ARCHIVE', 'DELETED'] },
+      };
+      const cleanStatus = status ? normalizeReportStatus(status, { allowLegacy: true }) : null;
+      if (cleanStatus && cleanStatus !== 'SEALED_ARCHIVE' && cleanStatus !== 'DELETED') {
+        match.status = cleanStatus;
+      } else if (cleanStatus === 'SEALED_ARCHIVE' || cleanStatus === 'DELETED') {
+        // Hồ sơ niêm phong/đã xóa bị ẩn khỏi hàng chờ hàng ngày của cả Counselor & Super Admin
+        return [];
       }
       const parsedRisk = Number(riskLevel);
       if (ALLOWED_RISK_LEVELS.includes(parsedRisk)) {
@@ -780,11 +1264,24 @@ async function connectMongoDatabase(mongoUri, options = {}) {
             lockedBy: 1,
             lockedReason: 1,
             status: 1,
+            statusHistory: 1,
             assignedCounselor: 1,
             assignedCounselorName: 1,
             assignedAt: 1,
             firstCounselorReplyAt: 1,
             resolvedAt: 1,
+            isPublicLookupRevoked: 1,
+            revokedAt: 1,
+            isSealedEvidence: 1,
+            sealedAt: 1,
+            sealedReason: 1,
+            evidenceIntegrityHash: 1,
+            deleteProposed: 1,
+            deleteProposedBy: 1,
+            deleteProposedReason: 1,
+            deleteProposedAt: 1,
+            studentRated: 1,
+            ratingScore: 1,
             createdAt: 1,
             updatedAt: 1,
             messageCount: { $size: '$msgs' },
@@ -812,7 +1309,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
 
     async findRecentForDeduplication(limit = 200) {
       const docs = await ReportModel.find(
-        {},
+        { status: { $ne: 'DELETED' } },
         {
           caseCode: 1,
           textContent: 1,
@@ -888,6 +1385,457 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         repo.getExpandedAnalytics(),
       ]);
       return { reports, analytics };
+    },
+
+    // ==================== WORKFLOW, REOPEN, FEEDBACK, VAULT & LEADERBOARD ====================
+    async reopenCaseByStudent(rawCaseCode, { content, reason = '' } = {}) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      const report = await ReportModel.findOne({ caseCode });
+      if (!report) return null;
+      assertReportEditable(report);
+
+      const currentStatus = normalizeReportStatus(report.status, { allowLegacy: true }) || 'NEW';
+      if (currentStatus !== 'RESOLVED') {
+        const err = new Error('Chỉ có thể mở lại hồ sơ khi đang ở trạng thái Đã xử lý (RESOLVED).');
+        err.status = 400;
+        err.code = 'INVALID_REOPEN_STATE';
+        throw err;
+      }
+
+      const cleanContent = String(content || '').trim();
+      const now = new Date();
+      let msgDoc = null;
+      if (cleanContent) {
+        msgDoc = await MessageModel.create({
+          caseCode,
+          senderRole: 'STUDENT',
+          senderLabel: 'Học sinh (Ẩn danh)',
+          content: encryptText(cleanContent, dek, caseCode),
+        });
+      }
+
+      report.status = 'IN_PROGRESS';
+      report.resolvedAt = null;
+      report.statusHistory.push({
+        from: 'RESOLVED',
+        to: 'IN_PROGRESS',
+        changedBy: 'STUDENT',
+        reason: String(reason || 'Học sinh cần hỗ trợ thêm (Reopen Case)').trim(),
+        at: now,
+      });
+      await report.save();
+
+      return {
+        report: sanitizeReport(report, { dek }),
+        message: msgDoc ? sanitizeMessage(msgDoc, { dek, caseCode }) : null,
+      };
+    },
+
+    async proposeDeleteCase(rawCaseCode, { proposedBy, reason } = {}) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      const report = await ReportModel.findOne({ caseCode });
+      if (!report) return null;
+      assertReportEditable(report);
+
+      report.deleteProposed = true;
+      report.deleteProposedBy = String(proposedBy || '').trim();
+      report.deleteProposedReason = String(reason || '').trim();
+      report.deleteProposedAt = new Date();
+      await report.save();
+      return sanitizeReport(report, { dek });
+    },
+
+    async sealAndShredCase(
+      rawCaseCode,
+      {
+        sealedReason = 'STUDENT_DELETED',
+        nextStatus = 'DELETED',
+        actor = 'STUDENT',
+        reason = '',
+        ratingScore = null,
+        tokenPepper: customPepper = null,
+      } = {}
+    ) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      if (!SEALED_REASONS.includes(sealedReason)) {
+        throw new Error('Lý do niêm phong bằng chứng không hợp lệ.');
+      }
+
+      const report = await ReportModel.findOne({ caseCode });
+      if (!report) return null;
+      if (report.isSealedEvidence) {
+        const err = new Error('Hồ sơ đã được niêm phong trước đó.');
+        err.status = 409;
+        err.code = 'ALREADY_SEALED';
+        throw err;
+      }
+
+      const msgDocs = await MessageModel.find({ caseCode }).sort({ createdAt: 1, _id: 1 }).lean();
+      const plainReport = sanitizeReport(report, { includeImage: true, includeInternalNotes: false, dek });
+      const plainMsgs = msgDocs.map((m) => sanitizeMessage(m, { dek, caseCode }));
+
+      const now = new Date();
+      const activePepper = resolveTokenPepper(customPepper || pepper);
+      const integrityHash = computeEvidenceIntegrityHash({
+        report: plainReport,
+        messages: plainMsgs,
+        sealedAt: now,
+        sealedReason,
+        pepper: activePepper,
+      });
+
+      const prevStatus = normalizeReportStatus(report.status, { allowLegacy: true }) || 'NEW';
+      const targetStatus = ALLOWED_STATUSES.includes(nextStatus) ? nextStatus : 'SEALED_ARCHIVE';
+
+      // Cryptographic Token Shredding: hủy hoàn toàn tokenHash & pinHash
+      report.tokenHash = null;
+      report.pinHash = null;
+      report.hasPin = false;
+      report.isPublicLookupRevoked = true;
+      report.revokedAt = now;
+
+      // Encrypted Evidence Vault Sealing
+      report.isSealedEvidence = true;
+      report.sealedAt = now;
+      report.sealedReason = sealedReason;
+      report.evidenceIntegrityHash = integrityHash;
+      report.status = targetStatus;
+      report.deleteProposed = false;
+      if (targetStatus === 'DELETED') {
+        report.deletedAt = now;
+        report.deletedBy = String(actor || 'SYSTEM').trim();
+        report.deletedReason = String(reason || sealedReason).trim();
+      }
+      if (ratingScore !== null && ratingScore !== undefined) {
+        report.studentRated = true;
+        report.ratingScore = Number(ratingScore);
+      }
+
+      report.statusHistory.push({
+        from: prevStatus,
+        to: targetStatus,
+        changedBy: String(actor || 'SYSTEM').trim(),
+        reason: String(reason || sealedReason).trim(),
+        at: now,
+      });
+
+      await report.save();
+      return sanitizeReport(report, { dek });
+    },
+
+    async softDeleteCaseByAdmin(rawCaseCode, { adminUsername, reason, tokenPepper: customPepper = null } = {}) {
+      const cleanReason = String(reason || '').trim();
+      if (cleanReason.length < 3) {
+        const err = new Error('Vui lòng nhập lý do xóa mềm hồ sơ (tối thiểu 3 ký tự).');
+        err.status = 400;
+        err.code = 'VALIDATION_ERROR';
+        throw err;
+      }
+      return repo.sealAndShredCase(rawCaseCode, {
+        sealedReason: 'ADMIN_DELETED',
+        nextStatus: 'DELETED',
+        actor: adminUsername || 'SUPER_ADMIN',
+        reason: cleanReason,
+        tokenPepper: customPepper,
+      });
+    },
+
+    async submitStudentFeedback(
+      rawCaseCode,
+      { rating, criteria, comment = '', tokenPepper: customPepper = null } = {}
+    ) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      const report = await ReportModel.findOne({ caseCode });
+      if (!report) return null;
+      assertReportEditable(report);
+
+      const normStatus = normalizeReportStatus(report.status, { allowLegacy: true }) || 'NEW';
+      if (normStatus !== 'RESOLVED') {
+        const err = new Error(
+          'Chỉ có thể gửi đánh giá khi Tổ tư vấn đã chuyển hồ sơ sang trạng thái Đã xử lý (RESOLVED).'
+        );
+        err.status = 400;
+        err.code = 'FEEDBACK_NOT_ALLOWED';
+        throw err;
+      }
+      if (report.studentRated) {
+        const err = new Error('Hồ sơ này đã được gửi đánh giá trước đó.');
+        err.status = 409;
+        err.code = 'ALREADY_RATED';
+        throw err;
+      }
+
+      let attributedUsername = report.assignedCounselor || null;
+      let attributedName = report.assignedCounselorName || null;
+      if (!attributedUsername && Array.isArray(report.statusHistory)) {
+        for (let i = report.statusHistory.length - 1; i >= 0; i -= 1) {
+          const act = report.statusHistory[i]?.changedBy;
+          if (act && act !== 'STUDENT' && act !== 'SYSTEM') {
+            attributedUsername = act;
+            break;
+          }
+        }
+      }
+
+      let attributedId = null;
+      if (attributedUsername) {
+        const uDoc = await UserModel.findOne({ username: attributedUsername.toLowerCase() }).lean();
+        if (uDoc) {
+          attributedId = String(uDoc._id);
+          attributedName = attributedName || uDoc.fullName;
+        }
+      }
+
+      let responseTimeMinutes = null;
+      if (report.createdAt) {
+        const refTime = report.firstCounselorReplyAt || report.resolvedAt;
+        if (refTime) {
+          const diff = (new Date(refTime).getTime() - new Date(report.createdAt).getTime()) / 60000;
+          if (Number.isFinite(diff) && diff >= 0) {
+            responseTimeMinutes = Number(diff.toFixed(2));
+          }
+        }
+      }
+
+      const cleanComment = String(comment || '').trim();
+      const commentEncrypted = cleanComment ? encryptText(cleanComment, dek, caseCode) : '';
+      const numericRating = Number(rating);
+
+      let createdFeedback;
+      try {
+        createdFeedback = await CounselorFeedbackModel.create({
+          caseCode,
+          counselorId: attributedId,
+          counselorUsername: attributedUsername ? attributedUsername.toLowerCase() : null,
+          counselorName: attributedName || null,
+          rating: numericRating,
+          criteria: {
+            speed: Number(criteria?.speed || numericRating),
+            empathy: Number(criteria?.empathy || numericRating),
+            helpfulness: Number(criteria?.helpfulness || numericRating),
+          },
+          commentEncrypted,
+          responseTimeMinutes,
+          createdAt: new Date(),
+        });
+      } catch (err) {
+        if (err?.code === 11000) {
+          const dupErr = new Error('Hồ sơ này đã được gửi đánh giá trước đó.');
+          dupErr.status = 409;
+          dupErr.code = 'ALREADY_RATED';
+          throw dupErr;
+        }
+        throw err;
+      }
+
+      let sealedReport;
+      try {
+        sealedReport = await repo.sealAndShredCase(caseCode, {
+          sealedReason: 'STUDENT_RATED_AND_CLOSED',
+          nextStatus: 'SEALED_ARCHIVE',
+          actor: 'STUDENT',
+          reason: 'Học sinh hoàn tất đánh giá và tự động niêm phong bằng chứng',
+          ratingScore: numericRating,
+          tokenPepper: customPepper,
+        });
+      } catch (err) {
+        await CounselorFeedbackModel.deleteOne({ caseCode }).catch(() => {});
+        throw err;
+      }
+
+      return {
+        feedback: {
+          id: String(createdFeedback._id),
+          caseCode: createdFeedback.caseCode,
+          counselorId: createdFeedback.counselorId || null,
+          counselorUsername: createdFeedback.counselorUsername || null,
+          rating: createdFeedback.rating,
+          criteria: createdFeedback.criteria,
+          responseTimeMinutes: createdFeedback.responseTimeMinutes,
+          createdAt: toIsoOrNull(createdFeedback.createdAt),
+        },
+        report: sealedReport,
+      };
+    },
+
+    async getCounselorLeaderboard({
+      timeframe = 'all',
+      viewerRole = 'COUNSELOR',
+      viewerUsername = null,
+    } = {}) {
+      const [usersList, reportDocs, feedbackDocs] = await Promise.all([
+        UserModel.find({}, { passwordHash: 0 }).lean(),
+        ReportModel.find(
+          {},
+          {
+            caseCode: 1,
+            status: 1,
+            assignedCounselor: 1,
+            assignedCounselorName: 1,
+            firstCounselorReplyAt: 1,
+            resolvedAt: 1,
+            sealedAt: 1,
+            sealedReason: 1,
+            updatedAt: 1,
+            createdAt: 1,
+          }
+        ).lean(),
+        CounselorFeedbackModel.find({}).sort({ createdAt: -1 }).lean(),
+      ]);
+
+      return computeLeaderboardFromData({
+        usersList,
+        reportDocs,
+        feedbackDocs,
+        timeframe,
+        viewerRole,
+        viewerUsername,
+        dek,
+      });
+    },
+
+    async listSealedVaultCases() {
+      const docs = await ReportModel.find(
+        {
+          $or: [{ isSealedEvidence: true }, { status: { $in: ['SEALED_ARCHIVE', 'DELETED'] } }],
+        },
+        {
+          caseCode: 1,
+          gradeLevel: 1,
+          riskLevel: 1,
+          category: 1,
+          status: 1,
+          isSealedEvidence: 1,
+          isPublicLookupRevoked: 1,
+          sealedAt: 1,
+          sealedReason: 1,
+          evidenceIntegrityHash: 1,
+          deletedAt: 1,
+          deletedBy: 1,
+          deletedReason: 1,
+          assignedCounselorName: 1,
+          studentRated: 1,
+          ratingScore: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        }
+      )
+        .sort({ sealedAt: -1, updatedAt: -1 })
+        .lean();
+
+      const caseCodes = docs.map((d) => d.caseCode);
+      const msgCountsArr =
+        caseCodes.length > 0
+          ? await MessageModel.aggregate([
+              { $match: { caseCode: { $in: caseCodes } } },
+              { $group: { _id: '$caseCode', count: { $sum: 1 } } },
+            ])
+          : [];
+      const countMap = new Map(msgCountsArr.map((c) => [c._id, c.count]));
+
+      return docs.map((d) => ({
+        caseCode: d.caseCode,
+        gradeLevel: d.gradeLevel || 'ANONYMOUS',
+        riskLevel: Number(d.riskLevel),
+        category: d.category,
+        status: normalizeReportStatus(d.status, { allowLegacy: true }) || d.status,
+        isSealedEvidence: Boolean(d.isSealedEvidence),
+        isPublicLookupRevoked: Boolean(d.isPublicLookupRevoked),
+        sealedAt: toIsoOrNull(d.sealedAt),
+        sealedReason: d.sealedReason || null,
+        hasIntegrityHash: Boolean(d.evidenceIntegrityHash),
+        evidenceIntegrityHashPrefix: d.evidenceIntegrityHash
+          ? `${String(d.evidenceIntegrityHash).slice(0, 12)}...`
+          : null,
+        deletedAt: toIsoOrNull(d.deletedAt),
+        deletedBy: d.deletedBy || null,
+        deletedReason: d.deletedReason || '',
+        assignedCounselorName: d.assignedCounselorName || null,
+        studentRated: Boolean(d.studentRated),
+        ratingScore: d.ratingScore ?? null,
+        messageCount: countMap.get(d.caseCode) || 0,
+        createdAt: toIsoOrNull(d.createdAt),
+      }));
+    },
+
+    async unsealVaultCase(rawCaseCode, { tokenPepper: customPepper = null } = {}) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      const reportDoc = await ReportModel.findOne({ caseCode }).lean();
+      if (!reportDoc) return null;
+
+      const msgDocs = await MessageModel.find({ caseCode }).sort({ createdAt: 1, _id: 1 }).lean();
+      const activePepper = resolveTokenPepper(customPepper || pepper);
+
+      let decryptionTamper = false;
+      let tamperDetail = '';
+      let sanitizedReport = null;
+      let sanitizedMsgs = [];
+
+      try {
+        sanitizedReport = sanitizeReport(reportDoc, {
+          includeImage: true,
+          includeInternalNotes: true,
+          dek,
+        });
+        sanitizedMsgs = msgDocs.map((m) => sanitizeMessage(m, { dek, caseCode }));
+      } catch (err) {
+        decryptionTamper = true;
+        tamperDetail = `Lỗi giải mã AES-256-GCM: ${err.message}`;
+        sanitizedReport = {
+          caseCode: reportDoc.caseCode,
+          status: normalizeReportStatus(reportDoc.status, { allowLegacy: true }) || reportDoc.status,
+          riskLevel: Number(reportDoc.riskLevel),
+          category: reportDoc.category,
+          sealedAt: toIsoOrNull(reportDoc.sealedAt),
+          sealedReason: reportDoc.sealedReason || null,
+          evidenceIntegrityHash: reportDoc.evidenceIntegrityHash || null,
+        };
+      }
+
+      let integrityValid = false;
+      if (!decryptionTamper && reportDoc.evidenceIntegrityHash && reportDoc.sealedAt) {
+        integrityValid = verifyEvidenceIntegrityHash({
+          expectedHash: reportDoc.evidenceIntegrityHash,
+          report: sanitizedReport,
+          messages: sanitizedMsgs,
+          sealedAt: reportDoc.sealedAt,
+          sealedReason: reportDoc.sealedReason,
+          pepper: activePepper,
+        });
+        if (!integrityValid) {
+          tamperDetail =
+            'Mã băm toàn vẹn (SHA-256 Evidence Integrity Hash) không khớp với nội dung hồ sơ/tin nhắn hiện tại.';
+        }
+      } else if (!decryptionTamper) {
+        tamperDetail = 'Hồ sơ chưa có mã băm niêm phong hợp lệ.';
+      }
+
+      return {
+        report: sanitizedReport,
+        messages: sanitizedMsgs,
+        integrity: {
+          valid: Boolean(integrityValid && !decryptionTamper),
+          tamperDetected: Boolean(!integrityValid || decryptionTamper),
+          badgeLabel:
+            integrityValid && !decryptionTamper
+              ? 'Bằng chứng nguyên vẹn 100%'
+              : 'CẢNH BÁO: Phát hiện dấu hiệu can thiệp dữ liệu',
+          detail: tamperDetail || 'Đã xác thực chữ ký băm toàn vẹn SHA-256 và giải mã AES-256-GCM.',
+          expectedHash: reportDoc.evidenceIntegrityHash || null,
+          sealedAt: toIsoOrNull(reportDoc.sealedAt),
+          sealedReason: reportDoc.sealedReason || null,
+        },
+      };
+    },
+
+    async _inspectRawFeedback(rawCaseCode) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      return CounselorFeedbackModel.findOne({ caseCode }).lean();
     },
 
     // ==================== USER & RBAC MANAGEMENT ====================
@@ -1213,9 +2161,11 @@ async function connectMongoDatabase(mongoUri, options = {}) {
  */
 function createMemoryDatabase(options = {}) {
   const dek = resolveDataEncryptionKey(options.dataEncryptionKey);
+  const pepper = resolveTokenPepper(options.tokenPepper);
   const reports = new Map(); // caseCode -> raw doc
   const tokenHashIndex = new Map(); // tokenHash -> caseCode
   const messages = [];
+  const feedbacks = new Map(); // caseCode -> raw feedback doc
   const users = new Map();
   const auditLogs = [];
 
@@ -1295,7 +2245,16 @@ function createMemoryDatabase(options = {}) {
         isChatLocked: false,
         lockedBy: null,
         lockedReason: '',
-        status: 'pending',
+        status: 'NEW',
+        statusHistory: [
+          {
+            from: null,
+            to: 'NEW',
+            changedBy: 'STUDENT',
+            reason: 'Tiếp nhận báo cáo ban đầu',
+            at: now,
+          },
+        ],
         assignedCounselor: null,
         assignedCounselorName: null,
         assignedAt: null,
@@ -1303,6 +2262,21 @@ function createMemoryDatabase(options = {}) {
         resolvedAt: null,
         internalNotes: [],
         riskHistory: [],
+        isPublicLookupRevoked: false,
+        revokedAt: null,
+        isSealedEvidence: false,
+        sealedAt: null,
+        sealedReason: null,
+        evidenceIntegrityHash: null,
+        deleteProposed: false,
+        deleteProposedBy: null,
+        deleteProposedReason: '',
+        deleteProposedAt: null,
+        deletedAt: null,
+        deletedBy: null,
+        deletedReason: '',
+        studentRated: false,
+        ratingScore: null,
         createdAt: now,
         updatedAt: now,
       };
@@ -1348,6 +2322,15 @@ function createMemoryDatabase(options = {}) {
       if (!caseCode) return null;
       const doc = reports.get(caseCode);
       if (!doc) return null;
+      const normStatus = normalizeReportStatus(doc.status, { allowLegacy: true }) || 'NEW';
+      if (
+        doc.isPublicLookupRevoked ||
+        doc.isSealedEvidence ||
+        normStatus === 'SEALED_ARCHIVE' ||
+        normStatus === 'DELETED'
+      ) {
+        return null;
+      }
 
       const thread = includeMessages
         ? messages
@@ -1396,6 +2379,20 @@ function createMemoryDatabase(options = {}) {
         .map((m) => JSON.parse(JSON.stringify(m)));
     },
 
+    async _inspectRawFeedback(rawCaseCode) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      const doc = feedbacks.get(caseCode);
+      return doc ? JSON.parse(JSON.stringify(doc)) : null;
+    },
+
+    async _mutateRawReportForTest(rawCaseCode, mutatorFn) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      const doc = reports.get(caseCode);
+      if (!doc || typeof mutatorFn !== 'function') return null;
+      mutatorFn(doc, { messages, feedbacks });
+      return JSON.parse(JSON.stringify(doc));
+    },
+
     async addMessage(rawCaseCode, senderRole, content, optionsArg = {}) {
       const caseCode = String(rawCaseCode || '').trim().toUpperCase();
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
@@ -1404,6 +2401,8 @@ function createMemoryDatabase(options = {}) {
       }
       const doc = reports.get(caseCode);
       if (!doc) return null;
+      assertReportEditable(doc);
+
       const now = new Date();
       const msg = {
         _id: new mongoose.Types.ObjectId().toString(),
@@ -1416,9 +2415,30 @@ function createMemoryDatabase(options = {}) {
       await validateWithModel(MessageModel, msg);
       messages.push(msg);
 
+      const currentStatus = normalizeReportStatus(doc.status, { allowLegacy: true }) || 'NEW';
       if (senderRole === 'COUNSELOR') {
-        if (doc.status === 'pending') {
-          doc.status = 'in_progress';
+        if (optionsArg.markWaitingStudent && currentStatus !== 'RESOLVED') {
+          if (currentStatus !== 'WAITING_STUDENT') {
+            doc.statusHistory.push({
+              _id: new mongoose.Types.ObjectId().toString(),
+              from: currentStatus,
+              to: 'WAITING_STUDENT',
+              changedBy: optionsArg.counselorUsername || 'COUNSELOR',
+              reason: 'Tư vấn viên đã phản hồi, chờ học sinh trả lời',
+              at: now,
+            });
+          }
+          doc.status = 'WAITING_STUDENT';
+        } else if (currentStatus === 'NEW') {
+          doc.status = 'IN_PROGRESS';
+          doc.statusHistory.push({
+            _id: new mongoose.Types.ObjectId().toString(),
+            from: 'NEW',
+            to: 'IN_PROGRESS',
+            changedBy: optionsArg.counselorUsername || 'COUNSELOR',
+            reason: 'Tư vấn viên phản hồi hỗ trợ',
+            at: now,
+          });
         }
         if (!doc.assignedCounselor && optionsArg.counselorUsername) {
           doc.assignedCounselor = optionsArg.counselorUsername;
@@ -1428,34 +2448,71 @@ function createMemoryDatabase(options = {}) {
         if (!doc.firstCounselorReplyAt) {
           doc.firstCounselorReplyAt = now;
         }
+      } else if (senderRole === 'STUDENT' && currentStatus === 'WAITING_STUDENT') {
+        doc.status = 'IN_PROGRESS';
+        doc.statusHistory.push({
+          _id: new mongoose.Types.ObjectId().toString(),
+          from: 'WAITING_STUDENT',
+          to: 'IN_PROGRESS',
+          changedBy: 'STUDENT',
+          reason: 'Học sinh đã gửi phản hồi mới',
+          at: now,
+        });
       }
       doc.updatedAt = now;
 
       return {
         message: sanitizeMessage(msg, { dek, caseCode }),
-        status: doc.status,
+        status: normalizeReportStatus(doc.status, { allowLegacy: true }) || 'NEW',
         assignedCounselor: doc.assignedCounselor,
+        assignedCounselorName: doc.assignedCounselorName || null,
         updatedAt: doc.updatedAt.toISOString(),
       };
     },
 
-    async updateReportStatus(rawCaseCode, newStatus, counselorUsername = null, counselorName = null) {
+    async updateReportStatus(
+      rawCaseCode,
+      rawNewStatus,
+      counselorUsername = null,
+      counselorName = null,
+      { reason = '', allowSystemTransitions = false } = {}
+    ) {
       const caseCode = String(rawCaseCode || '').trim().toUpperCase();
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
-      if (!ALLOWED_STATUSES.includes(newStatus)) {
-        throw new Error('Trạng thái không hợp lệ.');
+      const newStatus = normalizeReportStatus(rawNewStatus, { allowLegacy: false });
+      if (!newStatus || (!allowSystemTransitions && (newStatus === 'SEALED_ARCHIVE' || newStatus === 'DELETED'))) {
+        const err = new Error(
+          'Trạng thái xử lý không hợp lệ (chỉ chuyển trực tiếp giữa NEW, IN_PROGRESS, WAITING_STUDENT, RESOLVED).'
+        );
+        err.status = 400;
+        err.code = 'INVALID_STATUS';
+        throw err;
       }
       const doc = reports.get(caseCode);
       if (!doc) return null;
+      assertReportEditable(doc);
+
+      const prevStatus = normalizeReportStatus(doc.status, { allowLegacy: true }) || 'NEW';
       const now = new Date();
       doc.status = newStatus;
-      if (counselorUsername && newStatus !== 'pending' && !doc.assignedCounselor) {
+      if (prevStatus !== newStatus || reason) {
+        doc.statusHistory.push({
+          _id: new mongoose.Types.ObjectId().toString(),
+          from: prevStatus,
+          to: newStatus,
+          changedBy: counselorUsername || 'SYSTEM',
+          reason: String(reason || '').trim(),
+          at: now,
+        });
+      }
+      if (counselorUsername && newStatus !== 'NEW' && !doc.assignedCounselor) {
         doc.assignedCounselor = counselorUsername;
         doc.assignedCounselorName = counselorName || counselorUsername;
         doc.assignedAt = doc.assignedAt || now;
       }
-      doc.resolvedAt = newStatus === 'resolved' ? doc.resolvedAt || now : null;
+      doc.resolvedAt = newStatus === 'RESOLVED' ? doc.resolvedAt || now : null;
       doc.updatedAt = now;
+      await validateWithModel(ReportModel, doc);
       return sanitizeReport(doc, { dek });
     },
 
@@ -1464,6 +2521,7 @@ function createMemoryDatabase(options = {}) {
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
       const doc = reports.get(caseCode);
       if (!doc) return null;
+      assertReportEditable(doc);
 
       if (doc.assignedCounselor && doc.assignedCounselor !== username) {
         const err = new Error('Hồ sơ này đã được tư vấn viên khác tiếp nhận xử lý.');
@@ -1472,29 +2530,48 @@ function createMemoryDatabase(options = {}) {
         throw err;
       }
 
+      const prevStatus = normalizeReportStatus(doc.status, { allowLegacy: true }) || 'NEW';
       const now = new Date();
       doc.assignedCounselor = username;
       doc.assignedCounselorName = fullName || username;
       doc.assignedAt = doc.assignedAt || now;
-      if (doc.status === 'pending') {
-        doc.status = 'in_progress';
+      if (prevStatus === 'NEW') {
+        doc.status = 'IN_PROGRESS';
+        doc.statusHistory.push({
+          _id: new mongoose.Types.ObjectId().toString(),
+          from: 'NEW',
+          to: 'IN_PROGRESS',
+          changedBy: username || 'COUNSELOR',
+          reason: 'Tư vấn viên nhận xử lý ca',
+          at: now,
+        });
       }
       doc.updatedAt = now;
       return sanitizeReport(doc, { dek });
     },
 
-    async assignCase(rawCaseCode, { counselorUsername, counselorName } = {}) {
+    async assignCase(rawCaseCode, { counselorUsername, counselorName, assignedBy = 'SUPER_ADMIN' } = {}) {
       const caseCode = String(rawCaseCode || '').trim().toUpperCase();
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
       const doc = reports.get(caseCode);
       if (!doc) return null;
+      assertReportEditable(doc);
 
+      const prevStatus = normalizeReportStatus(doc.status, { allowLegacy: true }) || 'NEW';
       const now = new Date();
       doc.assignedCounselor = counselorUsername || null;
       doc.assignedCounselorName = counselorName || counselorUsername || null;
       doc.assignedAt = counselorUsername ? now : null;
-      if (counselorUsername && doc.status === 'pending') {
-        doc.status = 'in_progress';
+      if (counselorUsername && prevStatus === 'NEW') {
+        doc.status = 'IN_PROGRESS';
+        doc.statusHistory.push({
+          _id: new mongoose.Types.ObjectId().toString(),
+          from: 'NEW',
+          to: 'IN_PROGRESS',
+          changedBy: assignedBy || 'SUPER_ADMIN',
+          reason: `Phân công xử lý cho ${counselorUsername}`,
+          at: now,
+        });
       }
       doc.updatedAt = now;
       return sanitizeReport(doc, { dek });
@@ -1505,6 +2582,7 @@ function createMemoryDatabase(options = {}) {
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
       const doc = reports.get(caseCode);
       if (!doc) return null;
+      assertReportEditable(doc);
 
       const now = new Date();
       const note = {
@@ -1539,6 +2617,7 @@ function createMemoryDatabase(options = {}) {
       }
       const doc = reports.get(caseCode);
       if (!doc) return null;
+      assertReportEditable(doc);
 
       const now = new Date();
       doc.riskHistory.push({
@@ -1561,6 +2640,7 @@ function createMemoryDatabase(options = {}) {
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
       const doc = reports.get(caseCode);
       if (!doc) return null;
+      assertReportEditable(doc);
       doc.tags = Array.from(
         new Set((Array.isArray(tags) ? tags : []).map((t) => String(t).trim()).filter(Boolean))
       );
@@ -1573,6 +2653,7 @@ function createMemoryDatabase(options = {}) {
       if (!CASE_CODE_REGEX.test(caseCode)) return null;
       const doc = reports.get(caseCode);
       if (!doc) return null;
+      assertReportEditable(doc);
       const lockState = Boolean(isChatLocked);
       doc.isChatLocked = lockState;
       doc.lockedBy = lockState ? lockedBy : null;
@@ -1583,14 +2664,18 @@ function createMemoryDatabase(options = {}) {
 
     async listReportsPrioritized({ status, riskLevel } = {}) {
       const parsedRisk = Number(riskLevel);
-      const validStatus =
-        status && ALLOWED_STATUSES.includes(String(status).toLowerCase())
-          ? String(status).toLowerCase()
-          : null;
+      const validStatus = status ? normalizeReportStatus(status, { allowLegacy: true }) : null;
+      if (validStatus === 'SEALED_ARCHIVE' || validStatus === 'DELETED') {
+        return [];
+      }
       const validRisk = ALLOWED_RISK_LEVELS.includes(parsedRisk) ? parsedRisk : null;
 
       return Array.from(reports.values())
-        .filter((r) => (!validStatus || r.status === validStatus) && (!validRisk || r.riskLevel === validRisk))
+        .filter((r) => {
+          const norm = normalizeReportStatus(r.status, { allowLegacy: true }) || 'NEW';
+          if (r.isSealedEvidence || norm === 'SEALED_ARCHIVE' || norm === 'DELETED') return false;
+          return (!validStatus || norm === validStatus) && (!validRisk || r.riskLevel === validRisk);
+        })
         .sort((a, b) => {
           if (b.riskLevel !== a.riskLevel) return b.riskLevel - a.riskLevel;
           return b.createdAt - a.createdAt;
@@ -1608,6 +2693,7 @@ function createMemoryDatabase(options = {}) {
 
     async findRecentForDeduplication(limit = 200) {
       return Array.from(reports.values())
+        .filter((d) => normalizeReportStatus(d.status, { allowLegacy: true }) !== 'DELETED')
         .sort((a, b) => b.createdAt - a.createdAt)
         .slice(0, limit)
         .map((d) => ({
@@ -1645,6 +2731,410 @@ function createMemoryDatabase(options = {}) {
         memRepo.getExpandedAnalytics(),
       ]);
       return { reports: dashReports, analytics };
+    },
+
+    async reopenCaseByStudent(rawCaseCode, { content, reason = '' } = {}) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      const doc = reports.get(caseCode);
+      if (!doc) return null;
+      assertReportEditable(doc);
+
+      const currentStatus = normalizeReportStatus(doc.status, { allowLegacy: true }) || 'NEW';
+      if (currentStatus !== 'RESOLVED') {
+        const err = new Error('Chỉ có thể mở lại hồ sơ khi đang ở trạng thái Đã xử lý (RESOLVED).');
+        err.status = 400;
+        err.code = 'INVALID_REOPEN_STATE';
+        throw err;
+      }
+
+      const now = new Date();
+      let addedMsg = null;
+      const cleanContent = String(content || '').trim();
+      if (cleanContent) {
+        const msg = {
+          _id: new mongoose.Types.ObjectId().toString(),
+          caseCode,
+          senderRole: 'STUDENT',
+          senderLabel: 'Học sinh (Ẩn danh)',
+          content: encryptText(cleanContent, dek, caseCode),
+          createdAt: now,
+        };
+        await validateWithModel(MessageModel, msg);
+        messages.push(msg);
+        addedMsg = sanitizeMessage(msg, { dek, caseCode });
+      }
+
+      doc.status = 'IN_PROGRESS';
+      doc.resolvedAt = null;
+      doc.statusHistory.push({
+        _id: new mongoose.Types.ObjectId().toString(),
+        from: 'RESOLVED',
+        to: 'IN_PROGRESS',
+        changedBy: 'STUDENT',
+        reason: String(reason || 'Học sinh cần hỗ trợ thêm (Reopen Case)').trim(),
+        at: now,
+      });
+      doc.updatedAt = now;
+      await validateWithModel(ReportModel, doc);
+
+      return {
+        report: sanitizeReport(doc, { dek }),
+        message: addedMsg,
+      };
+    },
+
+    async proposeDeleteCase(rawCaseCode, { proposedBy, reason } = {}) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      const doc = reports.get(caseCode);
+      if (!doc) return null;
+      assertReportEditable(doc);
+
+      doc.deleteProposed = true;
+      doc.deleteProposedBy = String(proposedBy || '').trim();
+      doc.deleteProposedReason = String(reason || '').trim();
+      doc.deleteProposedAt = new Date();
+      doc.updatedAt = new Date();
+      await validateWithModel(ReportModel, doc);
+      return sanitizeReport(doc, { dek });
+    },
+
+    async sealAndShredCase(
+      rawCaseCode,
+      {
+        sealedReason = 'STUDENT_DELETED',
+        nextStatus = 'DELETED',
+        actor = 'STUDENT',
+        reason = '',
+        ratingScore = null,
+        tokenPepper: customPepper = null,
+      } = {}
+    ) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      if (!SEALED_REASONS.includes(sealedReason)) {
+        throw new Error('Lý do niêm phong bằng chứng không hợp lệ.');
+      }
+      const doc = reports.get(caseCode);
+      if (!doc) return null;
+      if (doc.isSealedEvidence) {
+        const err = new Error('Hồ sơ đã được niêm phong trước đó.');
+        err.status = 409;
+        err.code = 'ALREADY_SEALED';
+        throw err;
+      }
+
+      const thread = messages
+        .filter((m) => m.caseCode === caseCode)
+        .sort((a, b) => a.createdAt - b.createdAt)
+        .map((m) => sanitizeMessage(m, { dek, caseCode }));
+      const plainReport = sanitizeReport(doc, { includeImage: true, includeInternalNotes: false, dek });
+
+      const now = new Date();
+      const activePepper = resolveTokenPepper(customPepper || pepper);
+      const integrityHash = computeEvidenceIntegrityHash({
+        report: plainReport,
+        messages: thread,
+        sealedAt: now,
+        sealedReason,
+        pepper: activePepper,
+      });
+
+      const prevStatus = normalizeReportStatus(doc.status, { allowLegacy: true }) || 'NEW';
+      const targetStatus = ALLOWED_STATUSES.includes(nextStatus) ? nextStatus : 'SEALED_ARCHIVE';
+
+      if (doc.tokenHash) {
+        tokenHashIndex.delete(String(doc.tokenHash).toLowerCase());
+      }
+      doc.tokenHash = null;
+      doc.pinHash = null;
+      doc.hasPin = false;
+      doc.isPublicLookupRevoked = true;
+      doc.revokedAt = now;
+
+      doc.isSealedEvidence = true;
+      doc.sealedAt = now;
+      doc.sealedReason = sealedReason;
+      doc.evidenceIntegrityHash = integrityHash;
+      doc.status = targetStatus;
+      doc.deleteProposed = false;
+      if (targetStatus === 'DELETED') {
+        doc.deletedAt = now;
+        doc.deletedBy = String(actor || 'SYSTEM').trim();
+        doc.deletedReason = String(reason || sealedReason).trim();
+      }
+      if (ratingScore !== null && ratingScore !== undefined) {
+        doc.studentRated = true;
+        doc.ratingScore = Number(ratingScore);
+      }
+
+      doc.statusHistory.push({
+        _id: new mongoose.Types.ObjectId().toString(),
+        from: prevStatus,
+        to: targetStatus,
+        changedBy: String(actor || 'SYSTEM').trim(),
+        reason: String(reason || sealedReason).trim(),
+        at: now,
+      });
+      doc.updatedAt = now;
+      await validateWithModel(ReportModel, doc);
+      return sanitizeReport(doc, { dek });
+    },
+
+    async softDeleteCaseByAdmin(rawCaseCode, { adminUsername, reason, tokenPepper: customPepper = null } = {}) {
+      const cleanReason = String(reason || '').trim();
+      if (cleanReason.length < 3) {
+        const err = new Error('Vui lòng nhập lý do xóa mềm hồ sơ (tối thiểu 3 ký tự).');
+        err.status = 400;
+        err.code = 'VALIDATION_ERROR';
+        throw err;
+      }
+      return memRepo.sealAndShredCase(rawCaseCode, {
+        sealedReason: 'ADMIN_DELETED',
+        nextStatus: 'DELETED',
+        actor: adminUsername || 'SUPER_ADMIN',
+        reason: cleanReason,
+        tokenPepper: customPepper,
+      });
+    },
+
+    async submitStudentFeedback(
+      rawCaseCode,
+      { rating, criteria, comment = '', tokenPepper: customPepper = null } = {}
+    ) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      const doc = reports.get(caseCode);
+      if (!doc) return null;
+      assertReportEditable(doc);
+
+      const normStatus = normalizeReportStatus(doc.status, { allowLegacy: true }) || 'NEW';
+      if (normStatus !== 'RESOLVED') {
+        const err = new Error(
+          'Chỉ có thể gửi đánh giá khi Tổ tư vấn đã chuyển hồ sơ sang trạng thái Đã xử lý (RESOLVED).'
+        );
+        err.status = 400;
+        err.code = 'FEEDBACK_NOT_ALLOWED';
+        throw err;
+      }
+      if (doc.studentRated || feedbacks.has(caseCode)) {
+        const err = new Error('Hồ sơ này đã được gửi đánh giá trước đó.');
+        err.status = 409;
+        err.code = 'ALREADY_RATED';
+        throw err;
+      }
+
+      let attributedUsername = doc.assignedCounselor || null;
+      let attributedName = doc.assignedCounselorName || null;
+      if (!attributedUsername && Array.isArray(doc.statusHistory)) {
+        for (let i = doc.statusHistory.length - 1; i >= 0; i -= 1) {
+          const act = doc.statusHistory[i]?.changedBy;
+          if (act && act !== 'STUDENT' && act !== 'SYSTEM') {
+            attributedUsername = act;
+            break;
+          }
+        }
+      }
+
+      let attributedId = null;
+      if (attributedUsername) {
+        const cleanU = attributedUsername.toLowerCase();
+        for (const u of users.values()) {
+          if (u.username === cleanU) {
+            attributedId = String(u._id);
+            attributedName = attributedName || u.fullName;
+            break;
+          }
+        }
+      }
+
+      let responseTimeMinutes = null;
+      if (doc.createdAt) {
+        const refTime = doc.firstCounselorReplyAt || doc.resolvedAt;
+        if (refTime) {
+          const diff = (new Date(refTime).getTime() - new Date(doc.createdAt).getTime()) / 60000;
+          if (Number.isFinite(diff) && diff >= 0) {
+            responseTimeMinutes = Number(diff.toFixed(2));
+          }
+        }
+      }
+
+      const cleanComment = String(comment || '').trim();
+      const commentEncrypted = cleanComment ? encryptText(cleanComment, dek, caseCode) : '';
+      const numericRating = Number(rating);
+
+      const fbData = {
+        _id: new mongoose.Types.ObjectId().toString(),
+        caseCode,
+        counselorId: attributedId,
+        counselorUsername: attributedUsername ? attributedUsername.toLowerCase() : null,
+        counselorName: attributedName || null,
+        rating: numericRating,
+        criteria: {
+          speed: Number(criteria?.speed || numericRating),
+          empathy: Number(criteria?.empathy || numericRating),
+          helpfulness: Number(criteria?.helpfulness || numericRating),
+        },
+        commentEncrypted,
+        responseTimeMinutes,
+        createdAt: new Date(),
+      };
+      await validateWithModel(CounselorFeedbackModel, fbData);
+      feedbacks.set(caseCode, fbData);
+
+      let sealedReport;
+      try {
+        sealedReport = await memRepo.sealAndShredCase(caseCode, {
+          sealedReason: 'STUDENT_RATED_AND_CLOSED',
+          nextStatus: 'SEALED_ARCHIVE',
+          actor: 'STUDENT',
+          reason: 'Học sinh hoàn tất đánh giá và tự động niêm phong bằng chứng',
+          ratingScore: numericRating,
+          tokenPepper: customPepper,
+        });
+      } catch (err) {
+        feedbacks.delete(caseCode);
+        throw err;
+      }
+
+      return {
+        feedback: {
+          id: fbData._id,
+          caseCode: fbData.caseCode,
+          counselorId: fbData.counselorId || null,
+          counselorUsername: fbData.counselorUsername || null,
+          rating: fbData.rating,
+          criteria: fbData.criteria,
+          responseTimeMinutes: fbData.responseTimeMinutes,
+          createdAt: toIsoOrNull(fbData.createdAt),
+        },
+        report: sealedReport,
+      };
+    },
+
+    async getCounselorLeaderboard({
+      timeframe = 'all',
+      viewerRole = 'COUNSELOR',
+      viewerUsername = null,
+    } = {}) {
+      return computeLeaderboardFromData({
+        usersList: Array.from(users.values()),
+        reportDocs: Array.from(reports.values()),
+        feedbackDocs: Array.from(feedbacks.values()),
+        timeframe,
+        viewerRole,
+        viewerUsername,
+        dek,
+      });
+    },
+
+    async listSealedVaultCases() {
+      return Array.from(reports.values())
+        .filter((d) => {
+          const norm = normalizeReportStatus(d.status, { allowLegacy: true }) || 'NEW';
+          return d.isSealedEvidence || norm === 'SEALED_ARCHIVE' || norm === 'DELETED';
+        })
+        .sort((a, b) => new Date(b.sealedAt || b.updatedAt) - new Date(a.sealedAt || a.updatedAt))
+        .map((d) => {
+          const msgCount = messages.filter((m) => m.caseCode === d.caseCode).length;
+          return {
+            caseCode: d.caseCode,
+            gradeLevel: d.gradeLevel || 'ANONYMOUS',
+            riskLevel: Number(d.riskLevel),
+            category: d.category,
+            status: normalizeReportStatus(d.status, { allowLegacy: true }) || d.status,
+            isSealedEvidence: Boolean(d.isSealedEvidence),
+            isPublicLookupRevoked: Boolean(d.isPublicLookupRevoked),
+            sealedAt: toIsoOrNull(d.sealedAt),
+            sealedReason: d.sealedReason || null,
+            hasIntegrityHash: Boolean(d.evidenceIntegrityHash),
+            evidenceIntegrityHashPrefix: d.evidenceIntegrityHash
+              ? `${String(d.evidenceIntegrityHash).slice(0, 12)}...`
+              : null,
+            deletedAt: toIsoOrNull(d.deletedAt),
+            deletedBy: d.deletedBy || null,
+            deletedReason: d.deletedReason || '',
+            assignedCounselorName: d.assignedCounselorName || null,
+            studentRated: Boolean(d.studentRated),
+            ratingScore: d.ratingScore ?? null,
+            messageCount: msgCount,
+            createdAt: toIsoOrNull(d.createdAt),
+          };
+        });
+    },
+
+    async unsealVaultCase(rawCaseCode, { tokenPepper: customPepper = null } = {}) {
+      const caseCode = String(rawCaseCode || '').trim().toUpperCase();
+      if (!CASE_CODE_REGEX.test(caseCode)) return null;
+      const doc = reports.get(caseCode);
+      if (!doc) return null;
+
+      const rawMsgs = messages
+        .filter((m) => m.caseCode === caseCode)
+        .sort((a, b) => a.createdAt - b.createdAt);
+      const activePepper = resolveTokenPepper(customPepper || pepper);
+
+      let decryptionTamper = false;
+      let tamperDetail = '';
+      let sanitizedReport = null;
+      let sanitizedMsgs = [];
+
+      try {
+        sanitizedReport = sanitizeReport(doc, {
+          includeImage: true,
+          includeInternalNotes: true,
+          dek,
+        });
+        sanitizedMsgs = rawMsgs.map((m) => sanitizeMessage(m, { dek, caseCode }));
+      } catch (err) {
+        decryptionTamper = true;
+        tamperDetail = `Lỗi giải mã AES-256-GCM: ${err.message}`;
+        sanitizedReport = {
+          caseCode: doc.caseCode,
+          status: normalizeReportStatus(doc.status, { allowLegacy: true }) || doc.status,
+          riskLevel: Number(doc.riskLevel),
+          category: doc.category,
+          sealedAt: toIsoOrNull(doc.sealedAt),
+          sealedReason: doc.sealedReason || null,
+          evidenceIntegrityHash: doc.evidenceIntegrityHash || null,
+        };
+      }
+
+      let integrityValid = false;
+      if (!decryptionTamper && doc.evidenceIntegrityHash && doc.sealedAt) {
+        integrityValid = verifyEvidenceIntegrityHash({
+          expectedHash: doc.evidenceIntegrityHash,
+          report: sanitizedReport,
+          messages: sanitizedMsgs,
+          sealedAt: doc.sealedAt,
+          sealedReason: doc.sealedReason,
+          pepper: activePepper,
+        });
+        if (!integrityValid) {
+          tamperDetail =
+            'Mã băm toàn vẹn (SHA-256 Evidence Integrity Hash) không khớp với nội dung hồ sơ/tin nhắn hiện tại.';
+        }
+      } else if (!decryptionTamper) {
+        tamperDetail = 'Hồ sơ chưa có mã băm niêm phong hợp lệ.';
+      }
+
+      return {
+        report: sanitizedReport,
+        messages: sanitizedMsgs,
+        integrity: {
+          valid: Boolean(integrityValid && !decryptionTamper),
+          tamperDetected: Boolean(!integrityValid || decryptionTamper),
+          badgeLabel:
+            integrityValid && !decryptionTamper
+              ? 'Bằng chứng nguyên vẹn 100%'
+              : 'CẢNH BÁO: Phát hiện dấu hiệu can thiệp dữ liệu',
+          detail: tamperDetail || 'Đã xác thực chữ ký băm toàn vẹn SHA-256 và giải mã AES-256-GCM.',
+          expectedHash: doc.evidenceIntegrityHash || null,
+          sealedAt: toIsoOrNull(doc.sealedAt),
+          sealedReason: doc.sealedReason || null,
+        },
+      };
     },
 
     async seedDefaultSuperAdmin({ username, password, fullName = 'Tổ trưởng Tổ tư vấn' } = {}) {
@@ -1930,6 +3420,7 @@ function createMemoryDatabase(options = {}) {
       reports.clear();
       tokenHashIndex.clear();
       messages.length = 0;
+      feedbacks.clear();
       users.clear();
       auditLogs.length = 0;
     },

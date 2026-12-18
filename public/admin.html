@@ -176,6 +176,14 @@
             <i data-lucide="inbox" aria-hidden="true"></i>
             <span>Hồ sơ &amp; Cảnh báo (<span id="tab-reports-count">0</span>)</span>
           </button>
+          <button type="button" role="tab" id="tab-admin-leaderboard" class="tab-btn" aria-selected="false" aria-controls="panel-admin-leaderboard">
+            <i data-lucide="trophy" aria-hidden="true"></i>
+            <span>Bảng Xếp hạng Tổ tư vấn</span>
+          </button>
+          <button type="button" role="tab" id="tab-admin-vault" class="tab-btn" aria-selected="false" aria-controls="panel-admin-vault" hidden>
+            <i data-lucide="vault" aria-hidden="true"></i>
+            <span>Kho Niêm phong Bằng chứng</span>
+          </button>
           <button type="button" role="tab" id="tab-admin-users" class="tab-btn" aria-selected="false" aria-controls="panel-admin-users" hidden>
             <i data-lucide="users" aria-hidden="true"></i>
             <span>Tài khoản RBAC</span>
@@ -203,11 +211,11 @@
               <strong id="kpi-urgent" class="kpi-value tabular-nums">0</strong>
             </div>
             <div class="kpi-card kpi-pending dark:bg-[#1E293B] dark:border-[#334155]">
-              <span class="kpi-label">Đang chờ tiếp nhận</span>
+              <span class="kpi-label">Chờ xử lý / Đang xử lý</span>
               <strong id="kpi-pending" class="kpi-value tabular-nums">0</strong>
             </div>
             <div class="kpi-card kpi-resolved dark:bg-[#1E293B] dark:border-[#334155]">
-              <span class="kpi-label">Đã giải quyết</span>
+              <span class="kpi-label">Đã xử lý &amp; Niêm phong</span>
               <strong id="kpi-resolved" class="kpi-value tabular-nums">0</strong>
             </div>
           </div>
@@ -276,10 +284,11 @@
                 <div class="filter-group">
                   <span class="filter-label">Trạng thái:</span>
                   <div class="filter-chips" id="status-filter-chips" role="group" aria-label="Lọc theo trạng thái xử lý">
-                    <button type="button" class="filter-chip is-active" data-status="">Tất cả</button>
-                    <button type="button" class="filter-chip" data-status="pending">Chờ tiếp nhận</button>
-                    <button type="button" class="filter-chip" data-status="in_progress">Đang hỗ trợ</button>
-                    <button type="button" class="filter-chip" data-status="resolved">Đã giải quyết</button>
+                    <button type="button" class="filter-chip is-active" data-status="">Tất cả đang mở</button>
+                    <button type="button" class="filter-chip chip-status-new" data-status="NEW">Chờ xử lý</button>
+                    <button type="button" class="filter-chip chip-status-progress" data-status="IN_PROGRESS">Đang xử lý</button>
+                    <button type="button" class="filter-chip chip-status-waiting" data-status="WAITING_STUDENT">Chờ HS phản hồi</button>
+                    <button type="button" class="filter-chip chip-status-resolved" data-status="RESOLVED">Đã xử lý</button>
                   </div>
                 </div>
               </div>
@@ -316,6 +325,7 @@
                       <span id="cd-grade" class="grade-pill"></span>
                       <span id="cd-assignee-pill" class="assignee-pill">Chưa phân công</span>
                       <span id="cd-chat-locked-pill" class="chat-locked-pill" hidden>Chat đang khóa</span>
+                      <span id="cd-delete-proposed-pill" class="delete-proposed-pill" hidden>Đề xuất xóa (Spam)</span>
                       <span id="cd-dup-badge" class="dedup-chip" hidden></span>
                     </div>
                     <h3 id="cd-category" class="thread-category"></h3>
@@ -325,14 +335,15 @@
                   <div class="status-control-group">
                     <label for="cd-status-select" class="visually-hidden">Trạng thái xử lý hồ sơ</label>
                     <select id="cd-status-select" class="select-control">
-                      <option value="pending">Chờ tiếp nhận</option>
-                      <option value="in_progress">Đang hỗ trợ</option>
-                      <option value="resolved">Đã giải quyết</option>
+                      <option value="NEW">Chờ xử lý (NEW)</option>
+                      <option value="IN_PROGRESS">Đang xử lý (IN_PROGRESS)</option>
+                      <option value="WAITING_STUDENT">Chờ học sinh phản hồi</option>
+                      <option value="RESOLVED">Đã xử lý (Mở đánh giá)</option>
                     </select>
                   </div>
                 </div>
 
-                <!-- Thanh điều phối ca: Nhận ca, Phân công (SUPER_ADMIN), Khóa/Mở chat (SUPER_ADMIN) -->
+                <!-- Thanh điều phối ca: Nhận ca, Phân công, Khóa chat, Đề xuất xóa / Xóa mềm (Spam) -->
                 <div class="case-governance-bar">
                   <button type="button" id="btn-claim-case" class="btn btn-primary btn-sm">
                     <i data-lucide="user-plus" aria-hidden="true"></i>
@@ -352,7 +363,24 @@
                     <i data-lucide="lock" aria-hidden="true"></i>
                     <span id="cd-chat-lock-label">Khóa chat</span>
                   </button>
+
+                  <button type="button" id="btn-propose-delete-case" class="btn btn-secondary btn-sm" hidden>
+                    <i data-lucide="flag" aria-hidden="true"></i>
+                    <span>Đề xuất xóa (Spam)</span>
+                  </button>
+
+                  <button type="button" id="btn-admin-soft-delete" class="btn btn-danger-outline btn-sm" hidden>
+                    <i data-lucide="trash-2" aria-hidden="true"></i>
+                    <span>Xóa mềm &amp; Niêm phong</span>
+                  </button>
                 </div>
+
+                <details class="summary-disclosure compact-disclosure" id="cd-status-history-disclosure">
+                  <summary>Lịch sử chuyển trạng thái xử lý</summary>
+                  <div class="disclosure-body">
+                    <ul id="cd-status-history-list" class="risk-history-list"></ul>
+                  </div>
+                </details>
 
                 <!-- Gắn thẻ sự việc & Điều chỉnh mức rủi ro -->
                 <div class="case-controls-grid">
@@ -473,6 +501,50 @@
           </div>
         </div>
 
+        <!-- TAB A2: BẢNG XẾP HẠNG TỔ TƯ VẤN (COUNSELOR & SUPER_ADMIN) -->
+        <div id="panel-admin-leaderboard" role="tabpanel" aria-labelledby="tab-admin-leaderboard" hidden>
+          <section class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155]">
+            <div class="section-header-inline">
+              <div>
+                <h2><i data-lucide="trophy" aria-hidden="true"></i> Bảng Xếp hạng Tổ Tư vấn (Bayesian Average)</h2>
+                <p class="field-hint">Xếp hạng công bằng theo điểm đánh giá ẩn danh từ học sinh, số ca hoàn tất và tốc độ phản hồi SLA. <span id="lb-scope-note"></span></p>
+              </div>
+              <div class="leaderboard-timeframe-bar" id="lb-timeframe-chips" role="group" aria-label="Chọn khung thời gian">
+                <button type="button" class="filter-chip" data-timeframe="week">Tuần này</button>
+                <button type="button" class="filter-chip" data-timeframe="month">Tháng này</button>
+                <button type="button" class="filter-chip" data-timeframe="semester">Học kỳ</button>
+                <button type="button" class="filter-chip is-active" data-timeframe="all">Toàn thời gian</button>
+              </div>
+            </div>
+
+            <div id="lb-podium-grid" class="lb-podium-grid"></div>
+            <div id="lb-table-wrap" class="lb-table-wrap"></div>
+
+            <div class="lb-feedbacks-section">
+              <h3><i data-lucide="message-square-heart" aria-hidden="true"></i> Góp ý ẩn danh từ học sinh</h3>
+              <div id="lb-feedbacks-list" class="lb-feedbacks-list"></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- TAB A3: KHO NIÊM PHONG BẰNG CHỨNG (BREAK-GLASS - CHỈ SUPER_ADMIN) -->
+        <div id="panel-admin-vault" role="tabpanel" aria-labelledby="tab-admin-vault" hidden>
+          <section class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155]">
+            <div class="section-header-inline">
+              <div>
+                <h2><i data-lucide="vault" aria-hidden="true"></i> Kho Niêm phong Bằng chứng (Encrypted Evidence Vault)</h2>
+                <p class="field-hint">Các hồ sơ đã đánh giá hoàn tất hoặc bị xóa đều hủy vĩnh viễn mã tra cứu (Token Shredding) và khóa chỉnh sửa 100%. Chỉ Tổ trưởng được mở niêm phong theo giao thức Break-Glass.</p>
+              </div>
+              <button type="button" id="btn-refresh-vault" class="btn btn-secondary btn-sm">
+                <i data-lucide="refresh-cw" aria-hidden="true"></i>
+                <span>Làm mới Kho</span>
+              </button>
+            </div>
+
+            <div id="vault-cases-list" class="vault-cases-list"></div>
+          </section>
+        </div>
+
         <!-- TAB B: QUẢN LÝ TÀI KHOẢN TƯ VẤN VIÊN (CHỈ DÀNH CHO SUPER_ADMIN) -->
         <div id="panel-admin-users" role="tabpanel" aria-labelledby="tab-admin-users" hidden>
           <section class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155]">
@@ -523,6 +595,12 @@
                 <option value="UPDATE_TAGS">UPDATE_TAGS</option>
                 <option value="LOCK_CASE">LOCK_CASE</option>
                 <option value="UNLOCK_CASE">UNLOCK_CASE</option>
+                <option value="STUDENT_REOPEN_CASE">STUDENT_REOPEN_CASE</option>
+                <option value="STUDENT_RATED_SEAL">STUDENT_RATED_SEAL</option>
+                <option value="STUDENT_DELETED_SEAL">STUDENT_DELETED_SEAL</option>
+                <option value="PROPOSE_DELETE_CASE">PROPOSE_DELETE_CASE</option>
+                <option value="ADMIN_SOFT_DELETE_CASE">ADMIN_SOFT_DELETE_CASE</option>
+                <option value="UNSEAL_EVIDENCE_VIEW">UNSEAL_EVIDENCE_VIEW</option>
                 <option value="EXPORT_REPORT">EXPORT_REPORT</option>
                 <option value="CREATE_USER">CREATE_USER</option>
                 <option value="UPDATE_USER">UPDATE_USER</option>
@@ -703,6 +781,52 @@
           <button type="submit" id="btn-rp-submit" class="btn btn-primary">Cập nhật mật khẩu</button>
         </div>
       </form>
+    </div>
+  </dialog>
+
+  <!-- Modal Mở Niêm phong Bằng chứng (Break-Glass SUPER_ADMIN) -->
+  <dialog id="vault-unseal-dialog" class="modal-dialog modal-lg" closedby="any" aria-labelledby="vunseal-title">
+    <div class="dialog-header">
+      <h2 id="vunseal-title"><i data-lucide="shield-alert" aria-hidden="true"></i> Giao thức Break-Glass: Mở Niêm phong Bằng chứng</h2>
+      <button type="button" class="dialog-close-btn" command="close" commandfor="vault-unseal-dialog" aria-label="Đóng hộp thoại">
+        <i data-lucide="x" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <form id="vault-unseal-form" novalidate>
+        <input type="hidden" id="vunseal-case-code" value="">
+        <p class="dialog-desc">
+          Xác thực lại danh tính Tổ trưởng để giải mã và kiểm tra toàn vẹn hồ sơ <code id="vunseal-case-label" class="ticket-code-pill"></code>. Thao tác này sẽ được ghi cứng vào Nhật ký Kiểm toán bất biến (Audit Log).
+        </p>
+        <div class="form-group">
+          <label for="vunseal-password">Mật khẩu Tổ trưởng (SUPER_ADMIN)</label>
+          <input type="password" id="vunseal-password" required autocomplete="current-password" placeholder="Nhập mật khẩu tài khoản Tổ trưởng...">
+        </div>
+        <div class="form-group">
+          <label for="vunseal-reason">Lý do mở niêm phong (tối thiểu 15 ký tự)</label>
+          <textarea id="vunseal-reason" rows="2" required minlength="15" maxlength="800" placeholder="VD: Phối hợp Ban Giám hiệu xác minh bằng chứng vụ việc khẩn cấp..."></textarea>
+        </div>
+        <div id="vunseal-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
+        <div class="dialog-footer-actions">
+          <button type="button" class="btn btn-secondary" command="close" commandfor="vault-unseal-dialog">Đóng</button>
+          <button type="submit" id="btn-vunseal-submit" class="btn btn-primary">Xác thực &amp; Kiểm tra toàn vẹn</button>
+        </div>
+      </form>
+
+      <div id="vunseal-result-wrap" class="vault-unseal-result" hidden>
+        <div id="vunseal-integrity-banner" class="integrity-banner"></div>
+        <div class="vault-unseal-meta">
+          <p><strong>Phân loại &amp; Rủi ro:</strong> <span id="vunseal-meta-info"></span></p>
+          <p><strong>Nội dung báo cáo gốc:</strong> <span id="vunseal-report-text"></span></p>
+          <p id="vunseal-ocr-row" hidden><strong>OCR ảnh:</strong> <span id="vunseal-ocr-text"></span></p>
+          <div id="vunseal-notes-wrap" hidden>
+            <strong>Ghi chú nội bộ:</strong>
+            <ul id="vunseal-notes-list"></ul>
+          </div>
+        </div>
+        <h4>Lịch sử đoạn chat được niêm phong:</h4>
+        <div id="vunseal-messages-list" class="messages-wrap"></div>
+      </div>
     </div>
   </dialog>
 

@@ -503,11 +503,53 @@
                   <h3 id="tracker-category" class="thread-category"></h3>
                   <p id="tracker-meta" class="thread-meta"></p>
                 </div>
-                <button type="button" id="btn-refresh-tracker" class="btn btn-secondary btn-sm">
-                  <i data-lucide="refresh-cw" aria-hidden="true"></i>
-                  <span>Làm mới</span>
-                </button>
+                <div class="thread-header-actions">
+                  <button type="button" id="btn-refresh-tracker" class="btn btn-secondary btn-sm">
+                    <i data-lucide="refresh-cw" aria-hidden="true"></i>
+                    <span>Làm mới</span>
+                  </button>
+                  <button type="button" id="btn-open-student-delete" class="btn btn-danger-outline btn-sm">
+                    <i data-lucide="trash-2" aria-hidden="true"></i>
+                    <span>Xóa báo cáo &amp; Hủy mã tra cứu</span>
+                  </button>
+                </div>
               </div>
+
+              <!-- Banner khi hồ sơ đã được Tổ Tư vấn chuyển sang Đã xử lý (RESOLVED) -->
+              <section id="tracker-resolved-banner" class="resolved-action-banner" aria-label="Xác nhận hoàn tất hoặc mở lại hồ sơ" hidden>
+                <div class="resolved-banner-head">
+                  <i data-lucide="badge-check" aria-hidden="true"></i>
+                  <div>
+                    <h3>Tổ Tư vấn đã đánh dấu hồ sơ này ở trạng thái Đã xử lý</h3>
+                    <p>Nếu tình huống vẫn tiếp diễn hoặc bạn cần trao đổi thêm, hãy mở lại ca. Nếu đã ổn, hãy chấm điểm ẩn danh để đóng ca và hủy mã tra cứu bảo vệ bạn.</p>
+                  </div>
+                </div>
+                <div class="resolved-banner-actions">
+                  <button type="button" id="btn-open-reopen-box" class="btn btn-secondary btn-sm">
+                    <i data-lucide="rotate-ccw" aria-hidden="true"></i>
+                    <span>Mình vẫn cần hỗ trợ thêm</span>
+                  </button>
+                  <button type="button" id="btn-open-feedback-dialog" class="btn btn-primary btn-sm">
+                    <i data-lucide="star" aria-hidden="true"></i>
+                    <span>Xác nhận đã ổn &amp; Đánh giá Tổ tư vấn</span>
+                  </button>
+                </div>
+
+                <form id="student-reopen-form" class="reopen-inline-form" novalidate hidden>
+                  <label for="student-reopen-input">Chia sẻ thêm điều bạn đang gặp phải (ca sẽ tự chuyển về Đang xử lý):</label>
+                  <textarea
+                    id="student-reopen-input"
+                    rows="3"
+                    maxlength="4000"
+                    placeholder="Ví dụ: Bạn đó lại tiếp tục nhắn tin làm phiền mình..."
+                    required
+                  ></textarea>
+                  <div class="reopen-form-actions">
+                    <button type="button" id="btn-cancel-reopen" class="btn btn-ghost btn-sm">Đóng</button>
+                    <button type="submit" id="btn-submit-reopen" class="btn btn-primary btn-sm">Gửi &amp; Mở lại ca</button>
+                  </div>
+                </form>
+              </section>
 
               <details class="summary-disclosure">
                 <summary>Xem lại nội dung báo cáo, văn bản OCR &amp; sơ cứu AI</summary>
@@ -728,7 +770,7 @@
     </div>
   </footer>
 
-  <!-- Lightbox phóng to ảnh bằng chứng -->
+  <!-- Modal Phóng to ảnh bằng chứng -->
   <dialog id="image-lightbox-dialog" class="modal-dialog modal-lightbox" closedby="any" aria-labelledby="lightbox-title">
     <div class="dialog-header">
       <h2 id="lightbox-title"><i data-lucide="image" aria-hidden="true"></i> Ảnh bằng chứng đính kèm</h2>
@@ -738,6 +780,117 @@
     </div>
     <div class="lightbox-body">
       <img id="lightbox-img" src="" alt="Bằng chứng ảnh chụp màn hình phóng to">
+    </div>
+  </dialog>
+
+  <!-- Modal Đánh giá Tổ tư vấn & Niêm phong tự động -->
+  <dialog id="student-feedback-dialog" class="modal-dialog modal-sm" closedby="any" aria-labelledby="fb-dialog-title">
+    <div class="dialog-header">
+      <h2 id="fb-dialog-title"><i data-lucide="star" aria-hidden="true"></i> Đánh giá Chất lượng Tư vấn</h2>
+      <button type="button" class="dialog-close-btn" command="close" commandfor="student-feedback-dialog" aria-label="Đóng hộp thoại">
+        <i data-lucide="x" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <form id="student-feedback-form" novalidate>
+        <div class="form-group">
+          <span class="field-label-strong">1. Đánh giá tổng thể của bạn (bắt buộc)</span>
+          <div id="fb-overall-stars" class="star-rating-row" role="radiogroup" aria-label="Chấm điểm tổng thể từ 1 đến 5 sao">
+            <button type="button" class="star-btn is-selected" data-star="1" aria-label="1 sao">★</button>
+            <button type="button" class="star-btn is-selected" data-star="2" aria-label="2 sao">★</button>
+            <button type="button" class="star-btn is-selected" data-star="3" aria-label="3 sao">★</button>
+            <button type="button" class="star-btn is-selected" data-star="4" aria-label="4 sao">★</button>
+            <button type="button" class="star-btn is-selected" data-star="5" aria-label="5 sao">★</button>
+            <span id="fb-overall-label" class="star-score-label">5/5 sao</span>
+          </div>
+        </div>
+
+        <div class="criteria-rating-grid">
+          <div class="form-group">
+            <label for="fb-speed-select">Tốc độ phản hồi</label>
+            <select id="fb-speed-select" class="select-control select-sm">
+              <option value="5" selected>5 ★ — Rất nhanh chóng</option>
+              <option value="4">4 ★ — Nhanh</option>
+              <option value="3">3 ★ — Bình thường</option>
+              <option value="2">2 ★ — Hơi chậm</option>
+              <option value="1">1 ★ — Cần cải thiện</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="fb-empathy-select">Sự lắng nghe &amp; đồng cảm</label>
+            <select id="fb-empathy-select" class="select-control select-sm">
+              <option value="5" selected>5 ★ — Rất thấu hiểu</option>
+              <option value="4">4 ★ — Đồng cảm</option>
+              <option value="3">3 ★ — Ổn</option>
+              <option value="2">2 ★ — Chưa sát tâm lý</option>
+              <option value="1">1 ★ — Cần cải thiện</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="fb-helpfulness-select">Giải pháp hữu ích</label>
+            <select id="fb-helpfulness-select" class="select-control select-sm">
+              <option value="5" selected>5 ★ — Rất thiết thực</option>
+              <option value="4">4 ★ — Hữu ích</option>
+              <option value="3">3 ★ — Bình thường</option>
+              <option value="2">2 ★ — Chưa rõ cách làm</option>
+              <option value="1">1 ★ — Cần cải thiện</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="fb-comment-input">Lời nhắn cảm ơn hoặc góp ý ẩn danh (tùy chọn)</label>
+          <textarea
+            id="fb-comment-input"
+            rows="3"
+            maxlength="1500"
+            placeholder="Mọi góp ý đều hoàn toàn ẩn danh và giúp Thầy/Cô hỗ trợ học sinh tốt hơn..."
+          ></textarea>
+        </div>
+
+        <div class="privacy-shred-warning" role="note">
+          <i data-lucide="shield-alert" aria-hidden="true"></i>
+          <span><strong>Cảnh báo bảo mật:</strong> Sau khi gửi đánh giá, đoạn chat và mã tra cứu này sẽ tự động xóa khỏi cổng công khai để bảo vệ an toàn tuyệt đối cho bạn.</span>
+        </div>
+
+        <div id="fb-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
+
+        <div class="dialog-footer-actions">
+          <button type="button" class="btn btn-secondary" command="close" commandfor="student-feedback-dialog">Quay lại</button>
+          <button type="submit" id="btn-fb-submit" class="btn btn-primary">Gửi đánh giá &amp; Niêm phong ca</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Modal Xác nhận 2 bước Xóa báo cáo & Hủy mã tra cứu -->
+  <dialog id="student-delete-dialog" class="modal-dialog modal-sm" closedby="any" aria-labelledby="sdel-dialog-title">
+    <div class="dialog-header">
+      <h2 id="sdel-dialog-title"><i data-lucide="shield-off" aria-hidden="true"></i> Xóa báo cáo &amp; Hủy mã tra cứu</h2>
+      <button type="button" class="dialog-close-btn" command="close" commandfor="student-delete-dialog" aria-label="Đóng hộp thoại">
+        <i data-lucide="x" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div class="privacy-shred-warning" role="alert">
+        <i data-lucide="alert-triangle" aria-hidden="true"></i>
+        <span><strong>Lưu ý không thể hoàn tác:</strong> Khi xác nhận, toàn bộ đoạn chat sẽ biến mất khỏi cổng tra cứu và Token ID cũ sẽ bị hủy vĩnh viễn không ai có thể tra lại. Bằng chứng vẫn được niêm phong mã hóa an toàn để bảo vệ bạn khi cần thiết.</span>
+      </div>
+      <form id="student-delete-form" novalidate>
+        <div class="form-group">
+          <label for="sdel-reason-input">Lý do ngắn (tùy chọn)</label>
+          <input type="text" id="sdel-reason-input" maxlength="300" placeholder="VD: Đã giải quyết xong / Muốn xóa dấu vết khỏi thiết bị">
+        </div>
+        <label class="confirm-checkbox-row">
+          <input type="checkbox" id="sdel-confirm-check" required>
+          <span>Mình hiểu rằng Token ID cũ sẽ bị hủy vĩnh viễn và không thể tự mở lại đoạn chat này.</span>
+        </label>
+        <div id="sdel-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
+        <div class="dialog-footer-actions">
+          <button type="button" class="btn btn-secondary" command="close" commandfor="student-delete-dialog">Hủy bỏ</button>
+          <button type="submit" id="btn-sdel-submit" class="btn btn-danger-outline">Xác nhận Xóa &amp; Hủy mã</button>
+        </div>
+      </form>
     </div>
   </dialog>
 

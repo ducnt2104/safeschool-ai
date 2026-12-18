@@ -27,7 +27,13 @@ Module N-API viết bằng Rust (`napi` v2, `image` v0.25, `getrandom` v0.2, `sh
 - **Privacy-Preserving Rate Limiter & Honeypot:** Băm IP trên RAM bằng HMAC-SHA256 + CSPRNG salt xoay mỗi 60 phút (**0 IP lưu DB/log**), theo dõi thống kê chặn trực tiếp (`blockedSpam`, `blockedGibberish`, `blockedPromptInjection`, `blockedImageGate`, `blockedBruteForce`), bẫy `.hp-trap-field` (`hp_website`), lọc gibberish/link rác (giữ ngoại lệ cho cụm cầu cứu khẩn cấp).
 - **3-Layer Prompt Locking:** Layer 1 pre-LLM regex/deobfuscation firewall trên cả text và `ocrText` (`0` Cloud AI calls); Layer 2 `<untrusted_student_input>`/`<untrusted_ocr_text>` XML sandboxing + `IMMUTABLE_CORE_DIRECTIVE` + `temperature: 0.1`/`0.35`; Layer 3 `guardAiAnalysisOutput` & `guardAiChatOutput` chặn rò rỉ prompt và code block lạc đề.
 
-### 4. Quản trị Ca Tư vấn, Bảo mật Phiên & Kiểm toán Bất biến (`server.js`, `database.js`, `public/admin.js`)
+### 4. Quy trình 6 Trạng thái, Phản hồi Học sinh, Bảng Xếp hạng & Kho Niêm phong Bằng chứng (`database.js`, `server.js`, `public/admin.js`, `public/student.js`)
+- **6-State Case Lifecycle & Lịch sử Trạng thái:** Chuẩn hóa trạng thái `NEW` (*Chờ xử lý*), `IN_PROGRESS` (*Đang xử lý*), `WAITING_STUDENT` (*Chờ học sinh phản hồi*), `RESOLVED` (*Đã xử lý*), `SEALED_ARCHIVE` (*Đã đánh giá & Niêm phong*), `DELETED` (*Đã xóa mềm*) kèm `statusHistory` và `statusHistory` UI trên cả hai phân hệ.
+- **Mở lại Ca & Cổng Đánh giá Ẩn danh:** Khi hồ sơ ở trạng thái `RESOLVED`, học sinh có thể bấm **Mình vẫn cần hỗ trợ thêm** (chuyển lại `IN_PROGRESS`) hoặc chấm điểm 1–5 sao + 3 tiêu chí (*Tốc độ*, *Đồng cảm*, *Hữu ích*) + góp ý ẩn danh lưu vào `counselor_feedbacks` (mã hóa AES-256-GCM).
+- **Bảng Xếp hạng Tổ Tư vấn (`/admin/leaderboard`):** Xếp hạng công bằng theo công thức **Bayesian Average**, hỗ trợ lọc theo tuần/tháng/học kỳ/toàn thời gian, hiển thị SLA phản hồi TB & tỷ lệ hài lòng ≥ 4★; `SUPER_ADMIN` xem được toàn bộ góp ý, `COUNSELOR` chỉ xem góp ý dành cho chính mình.
+- **Token Shredding & Encrypted Evidence Vault (Break-Glass):** Khi học sinh gửi đánh giá hoặc bấm **Xóa báo cáo & Hủy mã tra cứu**, hệ thống hủy vĩnh viễn `tokenHash`/`pinHash` (`null` + `isPublicLookupRevoked: true`, lookup trả 404 thống nhất), đánh dấu `isSealedEvidence: true`, tính `evidenceIntegrityHash` (SHA-256 với `TOKEN_PEPPER`), khóa chỉnh sửa mọi API (`403 SEALED_EVIDENCE_READ_ONLY`) và ẩn ca khỏi hàng đợi hằng ngày. Chỉ `SUPER_ADMIN` mở xem lại qua **Kho Niêm phong Bằng chứng** bằng giao thức **Break-Glass** (xác thực lại mật khẩu + lý do tối thiểu 15 ký tự, tự động kiểm tra toàn vẹn SHA-256 & ghi Audit Log `UNSEAL_EVIDENCE_VIEW`).
+
+### 5. Quản trị Ca Tư vấn, Bảo mật Phiên & Kiểm toán Bất biến (`server.js`, `database.js`, `public/admin.js`)
 - **Bảo mật Tài khoản & Phiên RBAC:** Chính sách mật khẩu mạnh (`>= 8` ký tự gồm hoa, thường, số, ký tự đặc biệt); bắt buộc đổi mật khẩu lần đầu (`mustChangePassword` -> `403 MUST_CHANGE_PASSWORD`); tự khóa tạm tài khoản 15 phút sau 5 lần đăng nhập sai (`423 ACCOUNT_TEMP_LOCKED` + SSE `security_alert`); `tokenVersion` hỗ trợ **Force Logout mọi thiết bị** (`401 TOKEN_REVOKED`); tự động đăng xuất trên trình duyệt sau **30 phút không thao tác**.
 - **Điều phối & Xử lý Hồ sơ theo `caseCode`:** Nhận xử lý ca (`claim`), phân công tư vấn viên (`assign`, `SUPER_ADMIN`), ghi chú nội bộ mã hóa (`internalNotes`, ẩn hoàn toàn với học sinh), điều chỉnh mức rủi ro có lý do & lịch sử (`riskHistory`), gắn thẻ (`tags`), khóa/mở khóa chat chống quấy rối (`isChatLocked` -> `403 CASE_CHAT_LOCKED`), và mẫu phản hồi nhanh (`replyTemplates.js`).
 - **Nhật ký Kiểm toán Bất biến (`audit_logs`) & Giám sát Hệ thống:** Chặn sửa/xóa ở cấp Mongoose schema; chỉ `SUPER_ADMIN` được truy vấn `/api/admin/audit-logs`, xem `/api/admin/system-health` (hiển thị `GEMINI_API_KEYS` dạng ẩn `AIza...1234`, trạng thái MongoDB/Rust/LocalGuard), xem biểu đồ xu hướng & thời gian phản hồi trung bình, và xuất thống kê ẩn danh (`/api/admin/analytics/export`, **0% nội dung thô học sinh**).
@@ -61,7 +67,7 @@ npm start
 
 ### Kiểm thử tự động
 
-Chạy đầy đủ cả 3 bộ kiểm thử (`tests/api.test.js`, `tests/security_and_core.test.js`, `tests/anonymity_and_admin.test.js`):
+Chạy đầy đủ cả 4 bộ kiểm thử (`tests/api.test.js`, `tests/security_and_core.test.js`, `tests/anonymity_and_admin.test.js`, `tests/workflow_vault_leaderboard.test.js`):
 
 ```bash
 npm test

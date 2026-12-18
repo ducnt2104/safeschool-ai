@@ -258,6 +258,106 @@ function decryptStringArray(arr, key32, aad = '') {
   return arr.map((item) => decryptText(item, key32, aad));
 }
 
+function canonicalJsonValue(val) {
+  if (val === null || val === undefined) return null;
+  if (val instanceof Date) return val.toISOString();
+  if (Array.isArray(val)) return val.map(canonicalJsonValue);
+  if (typeof val === 'object') {
+    const out = {};
+    for (const k of Object.keys(val).sort()) {
+      if (val[k] !== undefined) {
+        out[k] = canonicalJsonValue(val[k]);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
+function buildCanonicalEvidencePayload({ report = {}, messages = [], sealedAt, sealedReason }) {
+  const isoSealedAt = sealedAt instanceof Date ? sealedAt.toISOString() : String(sealedAt || '');
+  const canonicalReport = {
+    caseCode: String(report.caseCode || ''),
+    gradeLevel: String(report.gradeLevel || 'ANONYMOUS'),
+    textContent: String(report.textContent || ''),
+    ocrText: String(report.ocrText || ''),
+    studentNote: String(report.studentNote || ''),
+    hasImage: Boolean(report.hasImage || report.evidenceImage),
+    imageHash: report.imageHash || null,
+    riskLevel: Number(report.riskLevel || 1),
+    category: String(report.category || ''),
+    evidenceExcerpt: String(report.evidenceExcerpt || ''),
+    detectedSignals: String(report.detectedSignals || ''),
+    legalPsychImpact: String(report.legalPsychImpact || ''),
+    psychologicalFirstAid: String(report.psychologicalFirstAid || ''),
+    actionableSteps: Array.isArray(report.actionableSteps)
+      ? report.actionableSteps.map((s) => String(s || ''))
+      : [],
+    createdAt: report.createdAt ? new Date(report.createdAt).toISOString() : '',
+  };
+
+  const canonicalMessages = (Array.isArray(messages) ? messages : [])
+    .slice()
+    .sort((a, b) => {
+      const ta = new Date(a.createdAt || 0).getTime();
+      const tb = new Date(b.createdAt || 0).getTime();
+      if (ta !== tb) return ta - tb;
+      return String(a.id || a._id || '').localeCompare(String(b.id || b._id || ''));
+    })
+    .map((m) => ({
+      senderRole: String(m.senderRole || ''),
+      senderLabel: String(m.senderLabel || ''),
+      content: String(m.content || ''),
+      createdAt: m.createdAt ? new Date(m.createdAt).toISOString() : '',
+    }));
+
+  return JSON.stringify(
+    canonicalJsonValue({
+      v: 1,
+      report: canonicalReport,
+      messages: canonicalMessages,
+      sealedAt: isoSealedAt,
+      sealedReason: String(sealedReason || ''),
+    })
+  );
+}
+
+function computeEvidenceIntegrityHash({ report, messages, sealedAt, sealedReason, pepper }) {
+  const secretPepper = resolveTokenPepper(pepper);
+  const canonicalPayload = buildCanonicalEvidencePayload({
+    report,
+    messages,
+    sealedAt,
+    sealedReason,
+  });
+  return crypto
+    .createHash('sha256')
+    .update(canonicalPayload, 'utf8')
+    .update('|')
+    .update(secretPepper, 'utf8')
+    .digest('hex');
+}
+
+function verifyEvidenceIntegrityHash({
+  expectedHash,
+  report,
+  messages,
+  sealedAt,
+  sealedReason,
+  pepper,
+}) {
+  const expected = String(expectedHash || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(expected)) return false;
+  const computed = computeEvidenceIntegrityHash({
+    report,
+    messages,
+    sealedAt,
+    sealedReason,
+    pepper,
+  });
+  return timingSafeEqualHex(expected, computed);
+}
+
 module.exports = {
   TOKEN_PREFIX,
   CROCKFORD_SAFE_ALPHABET,
@@ -278,4 +378,6 @@ module.exports = {
   decryptText,
   encryptStringArray,
   decryptStringArray,
+  computeEvidenceIntegrityHash,
+  verifyEvidenceIntegrityHash,
 };

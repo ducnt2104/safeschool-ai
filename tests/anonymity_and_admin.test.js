@@ -806,7 +806,7 @@ test('Admin Governance: Strong passwords, mustChangePassword, Force Logout, 5-fa
   });
   assert.equal(claim1.status, 200);
   assert.equal(claim1.data.report.assignedCounselor, 'counselor1');
-  assert.equal(claim1.data.report.status, 'in_progress');
+  assert.equal(claim1.data.report.status, 'IN_PROGRESS');
 
   // Claim conflict by counselor2 -> 409 CASE_ALREADY_CLAIMED
   const claimConflict = await ctx.request(`/api/counselor/reports/${caseCode}/claim`, {

@@ -30,6 +30,7 @@
     lastReports: [],
     lastUrgentCount: null,
     lastLoadedReportStatus: null,
+    leaderboardTimeframe: 'all',
     users: [],
     allowedTags: [...DEFAULT_ALLOWED_TAGS],
     quickTemplates: [],
@@ -164,7 +165,9 @@
     if (!banner || !textEl) return;
 
     const activeUrgentReports = (reports || []).filter(
-      (r) => Number(r.riskLevel) === 3 && r.status !== 'resolved'
+      (r) =>
+        Number(r.riskLevel) === 3 &&
+        !['RESOLVED', 'SEALED_ARCHIVE', 'DELETED', 'resolved'].includes(r.status)
     );
     const count = Math.max(Number(urgentActiveCount || 0), activeUrgentReports.length);
 
@@ -552,7 +555,9 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.setAttribute('role', 'listitem');
-      const isLevel3Unresolved = Number(item.riskLevel) === 3 && item.status !== 'resolved';
+      const isLevel3Unresolved =
+        Number(item.riskLevel) === 3 &&
+        !['RESOLVED', 'SEALED_ARCHIVE', 'DELETED', 'resolved'].includes(item.status);
       btn.className = `triage-item${state.selectedCaseCode === caseCode ? ' is-selected' : ''}${
         isLevel3Unresolved ? ' is-urgent-level-3' : ''
       }`;
@@ -569,7 +574,7 @@
       riskSpan.className = `risk-pill ${riskMeta.cls}${isLevel3Unresolved ? ' is-flashing' : ''}`;
       riskSpan.textContent = riskMeta.shortLabel;
 
-      const statusMeta = C.STATUS_META[item.status] || C.STATUS_META.pending;
+      const statusMeta = C.STATUS_META[item.status] || C.STATUS_META.NEW;
       const statusSpan = document.createElement('span');
       statusSpan.className = `status-pill ${statusMeta.cls}`;
       statusSpan.textContent = statusMeta.label;
@@ -581,7 +586,7 @@
         : 100;
       const tags = Array.isArray(item.tags) ? item.tags : [];
       let badgesRow = null;
-      if (item.suspectedAiOrEdited || item.isChatLocked || tags.length > 0) {
+      if (item.suspectedAiOrEdited || item.isChatLocked || item.deleteProposed || tags.length > 0) {
         badgesRow = document.createElement('div');
         badgesRow.className = 'triage-item-forensics';
         if (item.suspectedAiOrEdited) {
@@ -595,6 +600,12 @@
           lockPill.className = 'chat-locked-pill';
           lockPill.textContent = 'Chat khóa';
           badgesRow.appendChild(lockPill);
+        }
+        if (item.deleteProposed) {
+          const propPill = document.createElement('span');
+          propPill.className = 'delete-proposed-pill';
+          propPill.textContent = 'Đề xuất xóa (Spam)';
+          badgesRow.appendChild(propPill);
         }
         for (const tag of tags.slice(0, 3)) {
           const tagPill = document.createElement('span');
@@ -696,6 +707,14 @@
         chatLockedPill.hidden = !report.isChatLocked;
       }
 
+      const deleteProposedPill = document.getElementById('cd-delete-proposed-pill');
+      if (deleteProposedPill) {
+        deleteProposedPill.hidden = !report.deleteProposed;
+        if (report.deleteProposed) {
+          deleteProposedPill.textContent = `Đề xuất xóa bởi @${report.deleteProposedBy || 'tuvan'}`;
+        }
+      }
+
       const dupBadge = document.getElementById('cd-dup-badge');
       if (dupBadge) {
         if (report.isDuplicate) {
@@ -738,6 +757,37 @@
         lockBtn.hidden = !isSuperAdmin;
         if (lockLabel) {
           lockLabel.textContent = report.isChatLocked ? 'Mở khóa chat' : 'Khóa chat chống spam';
+        }
+      }
+
+      const proposeDeleteBtn = document.getElementById('btn-propose-delete-case');
+      if (proposeDeleteBtn) {
+        proposeDeleteBtn.hidden = isSuperAdmin || Boolean(report.deleteProposed);
+      }
+
+      const adminSoftDeleteBtn = document.getElementById('btn-admin-soft-delete');
+      if (adminSoftDeleteBtn) {
+        adminSoftDeleteBtn.hidden = !isSuperAdmin;
+      }
+
+      const statusHistList = document.getElementById('cd-status-history-list');
+      if (statusHistList) {
+        statusHistList.textContent = '';
+        const sHist = Array.isArray(report.statusHistory) ? report.statusHistory : [];
+        if (sHist.length === 0) {
+          const li = document.createElement('li');
+          li.textContent = 'Chưa có lịch sử chuyển trạng thái bổ sung.';
+          statusHistList.appendChild(li);
+        } else {
+          for (const entry of sHist.slice().reverse()) {
+            const li = document.createElement('li');
+            const fromLbl = entry.from ? C.STATUS_META[entry.from]?.label || entry.from : 'Khởi tạo';
+            const toLbl = C.STATUS_META[entry.to]?.label || entry.to;
+            li.textContent = `${fromLbl} → ${toLbl} · ${entry.changedBy || 'SYSTEM'}${
+              entry.reason ? ` (${entry.reason})` : ''
+            } · ${C.formatDateTime(entry.at)}`;
+            statusHistList.appendChild(li);
+          }
         }
       }
 
@@ -883,11 +933,13 @@
       state.lastAnalytics = analytics;
       state.lastReports = reports;
 
-      document.getElementById('tab-reports-count').textContent = String(analytics.total || 0);
+      document.getElementById('tab-reports-count').textContent = String(analytics.activeTotal ?? analytics.total ?? 0);
       document.getElementById('kpi-total').textContent = String(analytics.total || 0);
       document.getElementById('kpi-urgent').textContent = String(analytics.urgentActiveCount || 0);
-      document.getElementById('kpi-pending').textContent = String(analytics.byStatus?.pending || 0);
-      document.getElementById('kpi-resolved').textContent = String(analytics.byStatus?.resolved || 0);
+      const pendingCount = Number(analytics.byStatus?.NEW || 0) + Number(analytics.byStatus?.IN_PROGRESS || 0) + Number(analytics.byStatus?.WAITING_STUDENT || 0);
+      const resolvedCount = Number(analytics.byStatus?.RESOLVED || 0) + Number(analytics.byStatus?.SEALED_ARCHIVE || 0);
+      document.getElementById('kpi-pending').textContent = String(pendingCount);
+      document.getElementById('kpi-resolved').textContent = String(resolvedCount);
 
       const resolvedRateEl = document.getElementById('health-resolved-rate');
       if (resolvedRateEl) resolvedRateEl.textContent = `${Number(analytics.resolvedRatePct || 0)}%`;
@@ -981,6 +1033,26 @@
     es.addEventListener('student_message', onChangeEvent);
     es.addEventListener('counselor_message', onChangeEvent);
     es.addEventListener('status_changed', onChangeEvent);
+    es.addEventListener('case_updated', onChangeEvent);
+    es.addEventListener('case_reopened', (e) => {
+      let payload = {};
+      try {
+        payload = JSON.parse(e.data || '{}');
+      } catch {
+        payload = {};
+      }
+      C.showToast(`Hồ sơ ${payload.caseCode || ''} vừa được học sinh mở lại (cần hỗ trợ thêm)!`, 'error');
+      refreshDashboard({ preserveQueueScroll: true });
+    });
+    es.addEventListener('case_sealed', () => {
+      refreshDashboard({ preserveQueueScroll: true });
+      if (state.activeTab === 'vault' && state.user?.role === 'SUPER_ADMIN') {
+        loadVaultCases();
+      }
+      if (state.activeTab === 'leaderboard') {
+        loadLeaderboard();
+      }
+    });
     es.addEventListener('account_revoked', () => {
       handleLogout(false);
       C.showToast('Phiên làm việc của bạn đã bị thu hồi.', 'error');
@@ -1326,7 +1398,7 @@
             code.textContent = k.maskedKey || k.key || `Key #${idx + 1}`;
             const status = document.createElement('span');
             const isActive = k.status === 'active';
-            status.className = `status-pill ${isActive ? 'status-resolved' : 'status-pending'}`;
+            status.className = `status-pill ${isActive ? 'status-resolved' : 'status-new'}`;
             status.textContent = isActive
               ? 'Sẵn sàng'
               : `Cooldown (${k.cooldownRemainingSec || 0}s)`;
@@ -1430,14 +1502,14 @@
       roleBadge.textContent = u.role === 'SUPER_ADMIN' ? 'Tổ trưởng (SUPER_ADMIN)' : 'Tư vấn viên (COUNSELOR)';
 
       const statusBadge = document.createElement('span');
-      statusBadge.className = `status-pill ${u.isActive ? 'status-resolved' : 'status-pending'}`;
+      statusBadge.className = `status-pill ${u.isActive ? 'status-resolved' : 'status-new'}`;
       statusBadge.textContent = u.isActive ? 'Đang hoạt động' : 'Đã khóa';
 
       titleLine.append(nameStrong, userCode, roleBadge, statusBadge);
 
       if (u.mustChangePassword) {
         const mustPwBadge = document.createElement('span');
-        mustPwBadge.className = 'status-pill status-pending';
+        mustPwBadge.className = 'status-pill status-new';
         mustPwBadge.textContent = 'Bắt buộc đổi MK';
         titleLine.appendChild(mustPwBadge);
       }
@@ -1581,10 +1653,230 @@
     dialog.showModal();
   }
 
+  // ==================== LEADERBOARD & EVIDENCE VAULT ====================
+  async function loadLeaderboard() {
+    if (!state.user || state.user.mustChangePassword) return;
+    try {
+      const data = await C.apiFetch(
+        `/api/admin/leaderboard?timeframe=${encodeURIComponent(state.leaderboardTimeframe)}`
+      );
+      renderLeaderboard(data);
+    } catch (err) {
+      if (err.code === 'MUST_CHANGE_PASSWORD') {
+        openChangePasswordModal(true);
+      } else {
+        C.showToast(err.message, 'error');
+      }
+    }
+  }
+
+  function renderLeaderboard(data) {
+    const podiumEl = document.getElementById('lb-podium-grid');
+    const tableWrap = document.getElementById('lb-table-wrap');
+    const fbList = document.getElementById('lb-feedbacks-list');
+    const scopeNote = document.getElementById('lb-scope-note');
+    if (scopeNote) {
+      scopeNote.textContent =
+        state.user?.role === 'SUPER_ADMIN'
+          ? 'Tổ trưởng xem toàn bộ góp ý ẩn danh để khen thưởng & hỗ trợ chuyên môn.'
+          : 'Tư vấn viên xem bảng xếp hạng chung và góp ý ẩn danh dành riêng cho mình.';
+    }
+
+    const entries = Array.isArray(data?.leaderboard) ? data.leaderboard : [];
+    const feedbacks = Array.isArray(data?.recentFeedbacks) ? data.recentFeedbacks : [];
+
+    if (podiumEl) {
+      podiumEl.textContent = '';
+      for (const item of entries.slice(0, 3)) {
+        const card = document.createElement('div');
+        card.className = `lb-podium-card is-top-${item.rank}`;
+
+        const badge = document.createElement('span');
+        badge.className = 'lb-rank-badge';
+        badge.textContent = `Hạng #${item.rank}`;
+
+        const name = document.createElement('strong');
+        name.textContent = `${item.fullName} (@${item.username})`;
+
+        const metrics = document.createElement('div');
+        metrics.className = 'lb-podium-metrics';
+        metrics.textContent = `Bayesian: ${item.bayesianScore.toFixed(2)}★ · TB: ${item.avgRating.toFixed(
+          2
+        )}★ (${item.feedbackCount} đánh giá) · ${item.resolvedCount} ca xong · SLA: ${
+          item.avgResponseMinutes
+        } phút · Hài lòng ≥4★: ${item.satisfactionRatePct}%`;
+
+        card.append(badge, name, metrics);
+        podiumEl.appendChild(card);
+      }
+    }
+
+    if (tableWrap) {
+      tableWrap.textContent = '';
+      if (entries.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'empty-state compact';
+        empty.textContent = 'Chưa có dữ liệu xếp hạng trong khung thời gian đã chọn.';
+        tableWrap.appendChild(empty);
+      } else {
+        const table = document.createElement('table');
+        table.className = 'lb-table';
+        const thead = document.createElement('thead');
+        const trHead = document.createElement('tr');
+        for (const col of [
+          'Hạng',
+          'Tư vấn viên',
+          'Ca hoàn tất',
+          'Đánh giá (TB ★)',
+          'Điểm Bayesian',
+          'SLA phản hồi TB',
+          'Hài lòng (≥4★)',
+        ]) {
+          const th = document.createElement('th');
+          th.textContent = col;
+          trHead.appendChild(th);
+        }
+        thead.appendChild(trHead);
+        table.appendChild(thead);
+
+        const tbody = document.createElement('tbody');
+        for (const row of entries) {
+          const tr = document.createElement('tr');
+          if (row.rank <= 3) tr.className = `is-top-${row.rank}`;
+          const cells = [
+            `#${row.rank}`,
+            `${row.fullName} (@${row.username})`,
+            String(row.resolvedCount),
+            row.feedbackCount > 0 ? `${row.avgRating.toFixed(2)}★ (${row.feedbackCount})` : 'Chưa có',
+            row.feedbackCount > 0 ? row.bayesianScore.toFixed(3) : '—',
+            `${row.avgResponseMinutes} phút`,
+            `${row.satisfactionRatePct}%`,
+          ];
+          for (const txt of cells) {
+            const td = document.createElement('td');
+            td.textContent = txt;
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        tableWrap.appendChild(table);
+      }
+    }
+
+    if (fbList) {
+      fbList.textContent = '';
+      if (feedbacks.length === 0) {
+        const p = document.createElement('p');
+        p.className = 'field-hint';
+        p.textContent = 'Chưa có góp ý văn bản ẩn danh nào hiển thị trong phạm vi quyền của bạn.';
+        fbList.appendChild(p);
+      } else {
+        for (const fb of feedbacks) {
+          const item = document.createElement('div');
+          item.className = 'lb-feedback-item';
+          const top = document.createElement('div');
+          top.className = 'lb-feedback-head';
+          const left = document.createElement('strong');
+          left.textContent = `${fb.caseCode} · ${fb.counselorName || 'Tổ tư vấn'} · ${fb.rating}★`;
+          const right = document.createElement('span');
+          right.className = 'field-hint';
+          right.textContent = `Tốc độ ${fb.criteria?.speed || fb.rating}★ · Đồng cảm ${
+            fb.criteria?.empathy || fb.rating
+          }★ · Hữu ích ${fb.criteria?.helpfulness || fb.rating}★ · ${C.formatDateTime(fb.createdAt)}`;
+          top.append(left, right);
+          const body = document.createElement('p');
+          body.className = 'lb-feedback-comment';
+          body.textContent = fb.comment || '(Không kèm lời nhắn văn bản)';
+          item.append(top, body);
+          fbList.appendChild(item);
+        }
+      }
+    }
+  }
+
+  async function loadVaultCases() {
+    if (!state.user || state.user.role !== 'SUPER_ADMIN' || state.user.mustChangePassword) return;
+    try {
+      const data = await C.apiFetch('/api/admin/vault');
+      renderVaultCases(data.cases || []);
+    } catch (err) {
+      C.showToast(err.message, 'error');
+    }
+  }
+
+  function renderVaultCases(cases) {
+    const wrap = document.getElementById('vault-cases-list');
+    if (!wrap) return;
+    wrap.textContent = '';
+    if (!Array.isArray(cases) || cases.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'empty-state compact';
+      p.textContent = 'Chưa có hồ sơ nào trong Kho Niêm phong Bằng chứng.';
+      wrap.appendChild(p);
+      return;
+    }
+
+    for (const c of cases) {
+      const card = document.createElement('div');
+      card.className = 'vault-case-card';
+
+      const info = document.createElement('div');
+      info.className = 'vault-case-info';
+
+      const titleLine = document.createElement('div');
+      titleLine.className = 'user-row-title';
+      const codeEl = document.createElement('code');
+      codeEl.className = 'ticket-code-pill';
+      codeEl.textContent = c.caseCode;
+      const statusMeta = C.STATUS_META[c.status] || C.STATUS_META.SEALED_ARCHIVE;
+      const stPill = document.createElement('span');
+      stPill.className = `status-pill ${statusMeta.cls}`;
+      stPill.textContent = statusMeta.label;
+      const riskMeta = C.RISK_META[c.riskLevel] || C.RISK_META[1];
+      const rPill = document.createElement('span');
+      rPill.className = `risk-pill ${riskMeta.cls}`;
+      rPill.textContent = riskMeta.shortLabel;
+      titleLine.append(codeEl, stPill, rPill);
+
+      const meta = document.createElement('p');
+      meta.className = 'user-row-meta';
+      meta.textContent = `${c.category || ''} · Niêm phong: ${C.formatDateTime(
+        c.sealedAt
+      )} · Lý do: ${c.sealedReason || 'SEALED'} · ${c.messageCount || 0} tin nhắn · Token Revoked: ${
+        c.isPublicLookupRevoked ? 'YES' : 'NO'
+      } · Integrity SHA-256: ${c.evidenceIntegrityHashPrefix || 'N/A'}`;
+
+      info.append(titleLine, meta);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary btn-sm';
+      btn.textContent = 'Mở niêm phong (Break-Glass)';
+      btn.addEventListener('click', () => openVaultUnsealDialog(c.caseCode));
+
+      card.append(info, btn);
+      wrap.appendChild(card);
+    }
+  }
+
+  function openVaultUnsealDialog(caseCode) {
+    const dialog = document.getElementById('vault-unseal-dialog');
+    if (!dialog) return;
+    document.getElementById('vunseal-case-code').value = caseCode;
+    document.getElementById('vunseal-case-label').textContent = caseCode;
+    document.getElementById('vunseal-password').value = '';
+    document.getElementById('vunseal-reason').value = '';
+    C.setInlineAlert(document.getElementById('vunseal-error'), '');
+    const resWrap = document.getElementById('vunseal-result-wrap');
+    if (resWrap) resWrap.hidden = true;
+    dialog.showModal();
+  }
+
   // ==================== AUTH & ADMIN TABS ====================
   function switchAdminTab(tabName) {
     const isSuper = state.user?.role === 'SUPER_ADMIN';
-    if (tabName !== 'reports' && !isSuper) {
+    if (tabName !== 'reports' && tabName !== 'leaderboard' && !isSuper) {
       tabName = 'reports';
     }
     state.activeTab = tabName;
@@ -1593,6 +1885,14 @@
       reports: {
         btn: document.getElementById('tab-admin-reports'),
         panel: document.getElementById('panel-admin-reports'),
+      },
+      leaderboard: {
+        btn: document.getElementById('tab-admin-leaderboard'),
+        panel: document.getElementById('panel-admin-leaderboard'),
+      },
+      vault: {
+        btn: document.getElementById('tab-admin-vault'),
+        panel: document.getElementById('panel-admin-vault'),
       },
       users: {
         btn: document.getElementById('tab-admin-users'),
@@ -1619,7 +1919,11 @@
       }
     }
 
-    if (tabName === 'users') {
+    if (tabName === 'leaderboard') {
+      loadLeaderboard();
+    } else if (tabName === 'vault') {
+      loadVaultCases();
+    } else if (tabName === 'users') {
       loadUsersList();
     } else if (tabName === 'audit') {
       loadAuditLogs(1);
@@ -1637,6 +1941,8 @@
     const soundBtn = document.getElementById('btn-sound-toggle');
     const usersTab = document.getElementById('tab-admin-users');
     const usersPanel = document.getElementById('panel-admin-users');
+    const vaultTab = document.getElementById('tab-admin-vault');
+    const vaultPanel = document.getElementById('panel-admin-vault');
     const auditTab = document.getElementById('tab-admin-audit');
     const auditPanel = document.getElementById('panel-admin-audit');
     const healthTab = document.getElementById('tab-admin-health');
@@ -1662,16 +1968,19 @@
       }
 
       const isSuperAdmin = user.role === 'SUPER_ADMIN';
+      if (vaultTab) vaultTab.hidden = !isSuperAdmin;
       if (usersTab) usersTab.hidden = !isSuperAdmin;
       if (auditTab) auditTab.hidden = !isSuperAdmin;
       if (healthTab) healthTab.hidden = !isSuperAdmin;
       if (!isSuperAdmin) {
+        if (vaultPanel) vaultPanel.hidden = true;
         if (usersPanel) usersPanel.hidden = true;
         if (auditPanel) auditPanel.hidden = true;
         if (healthPanel) healthPanel.hidden = true;
       }
 
-      switchAdminTab('reports');
+      const initialTab = window.location.pathname.includes('/leaderboard') ? 'leaderboard' : 'reports';
+      switchAdminTab(initialTab);
       refreshDashboard();
       loadCounselorTemplates();
       if (isSuperAdmin) loadUsersList();
@@ -1682,6 +1991,8 @@
       disconnectAlertStream();
       const forceDlg = document.getElementById('force-change-pw-dialog');
       if (forceDlg && forceDlg.open) forceDlg.close();
+      if (vaultTab) vaultTab.hidden = true;
+      if (vaultPanel) vaultPanel.hidden = true;
       if (usersTab) usersTab.hidden = true;
       if (usersPanel) usersPanel.hidden = true;
       if (auditTab) auditTab.hidden = true;
@@ -1814,9 +2125,94 @@
     });
 
     document.getElementById('tab-admin-reports')?.addEventListener('click', () => switchAdminTab('reports'));
+    document.getElementById('tab-admin-leaderboard')?.addEventListener('click', () =>
+      switchAdminTab('leaderboard')
+    );
+    document.getElementById('tab-admin-vault')?.addEventListener('click', () => switchAdminTab('vault'));
     document.getElementById('tab-admin-users')?.addEventListener('click', () => switchAdminTab('users'));
     document.getElementById('tab-admin-audit')?.addEventListener('click', () => switchAdminTab('audit'));
     document.getElementById('tab-admin-health')?.addEventListener('click', () => switchAdminTab('health'));
+
+    for (const chip of document.querySelectorAll('#lb-timeframe-chips .filter-chip')) {
+      chip.addEventListener('click', () => {
+        for (const c of document.querySelectorAll('#lb-timeframe-chips .filter-chip')) {
+          c.classList.remove('is-active');
+        }
+        chip.classList.add('is-active');
+        state.leaderboardTimeframe = chip.getAttribute('data-timeframe') || 'all';
+        loadLeaderboard();
+      });
+    }
+
+    document.getElementById('btn-refresh-vault')?.addEventListener('click', loadVaultCases);
+
+    const vaultUnsealForm = document.getElementById('vault-unseal-form');
+    vaultUnsealForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const caseCode = document.getElementById('vunseal-case-code')?.value || '';
+      const password = document.getElementById('vunseal-password')?.value || '';
+      const reason = document.getElementById('vunseal-reason')?.value.trim() || '';
+      const errEl = document.getElementById('vunseal-error');
+      const submitBtn = document.getElementById('btn-vunseal-submit');
+      const resWrap = document.getElementById('vunseal-result-wrap');
+      C.setInlineAlert(errEl, '');
+      if (submitBtn) submitBtn.disabled = true;
+
+      try {
+        const res = await C.apiFetch(`/api/admin/vault/${encodeURIComponent(caseCode)}/unseal`, {
+          method: 'POST',
+          body: JSON.stringify({ password, reason }),
+        });
+        document.getElementById('vunseal-password').value = '';
+        const intBanner = document.getElementById('vunseal-integrity-banner');
+        if (intBanner) {
+          intBanner.className = `integrity-banner ${res.integrity?.valid ? 'is-valid' : 'is-tampered'}`;
+          intBanner.textContent = `${res.integrity?.badgeLabel || ''} — ${res.integrity?.detail || ''}`;
+        }
+        document.getElementById('vunseal-meta-info').textContent = `${res.report?.category || ''} · Mức ${
+          res.report?.riskLevel || 1
+        } · Trạng thái ${res.report?.status || ''}`;
+        document.getElementById('vunseal-report-text').textContent =
+          res.report?.textContent || res.report?.studentNote || '(Không có văn bản)';
+
+        const ocrRow = document.getElementById('vunseal-ocr-row');
+        const ocrTxt = document.getElementById('vunseal-ocr-text');
+        if (ocrRow && ocrTxt && res.report?.ocrText) {
+          ocrTxt.textContent = res.report.ocrText;
+          ocrRow.hidden = false;
+        } else if (ocrRow) {
+          ocrRow.hidden = true;
+        }
+
+        const notesWrap = document.getElementById('vunseal-notes-wrap');
+        const notesList = document.getElementById('vunseal-notes-list');
+        if (notesWrap && notesList) {
+          notesList.textContent = '';
+          const notes = res.report?.internalNotes || [];
+          if (notes.length > 0) {
+            for (const n of notes) {
+              const li = document.createElement('li');
+              li.textContent = `[${n.authorName || n.authorUsername}] ${n.content}`;
+              notesList.appendChild(li);
+            }
+            notesWrap.hidden = false;
+          } else {
+            notesWrap.hidden = true;
+          }
+        }
+
+        C.renderMessagesThread(
+          document.getElementById('vunseal-messages-list'),
+          res.messages || [],
+          'COUNSELOR'
+        );
+        if (resWrap) resWrap.hidden = false;
+      } catch (err) {
+        C.setInlineAlert(errEl, err.message);
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    });
 
     document.getElementById('btn-admin-logout').addEventListener('click', () => handleLogout(true));
     document.getElementById('btn-refresh-dashboard').addEventListener('click', async () => {
@@ -1848,8 +2244,11 @@
       }
       await refreshDashboard();
       const firstUrgent =
-        state.lastReports.find((r) => Number(r.riskLevel) === 3 && r.status !== 'resolved') ||
-        state.lastReports[0];
+        state.lastReports.find(
+          (r) =>
+            Number(r.riskLevel) === 3 &&
+            !['RESOLVED', 'SEALED_ARCHIVE', 'DELETED', 'resolved'].includes(r.status)
+        ) || state.lastReports[0];
       if (firstUrgent) {
         await loadReportDetail(firstUrgent.caseCode, true, { explicit: true });
       }
@@ -1893,7 +2292,7 @@
     const statusSelect = document.getElementById('cd-status-select');
     statusSelect.addEventListener('change', async () => {
       if (!state.selectedCaseCode) return;
-      const previousStatus = state.lastLoadedReportStatus || 'pending';
+      const previousStatus = state.lastLoadedReportStatus || 'NEW';
       try {
         await C.apiFetch(`/api/counselor/reports/${encodeURIComponent(state.selectedCaseCode)}/status`, {
           method: 'PATCH',
@@ -1904,6 +2303,47 @@
         await refreshDashboard({ preserveQueueScroll: true });
       } catch (err) {
         statusSelect.value = previousStatus;
+        C.showToast(err.message, 'error');
+      }
+    });
+
+    // Propose Delete (COUNSELOR -> SUPER_ADMIN duyệt)
+    document.getElementById('btn-propose-delete-case')?.addEventListener('click', async () => {
+      if (!state.selectedCaseCode) return;
+      const reason = window.prompt('Nhập lý do đề xuất xóa (Spam/Tin báo giả, tối thiểu 3 ký tự):', '');
+      if (!reason || reason.trim().length < 3) return;
+      try {
+        await C.apiFetch(
+          `/api/counselor/reports/${encodeURIComponent(state.selectedCaseCode)}/propose-delete`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ reason: reason.trim() }),
+          }
+        );
+        C.showToast('Đã gắn cờ đề xuất xóa ca để Tổ trưởng xem xét.', 'success');
+        await refreshDashboard({ preserveQueueScroll: true });
+      } catch (err) {
+        C.showToast(err.message, 'error');
+      }
+    });
+
+    // Admin Soft Delete + Seal Evidence (SUPER_ADMIN)
+    document.getElementById('btn-admin-soft-delete')?.addEventListener('click', async () => {
+      if (!state.selectedCaseCode) return;
+      const reason = window.prompt(
+        `Xóa mềm & Niêm phong ca ${state.selectedCaseCode}? Nhập lý do bắt buộc (tối thiểu 3 ký tự):`,
+        ''
+      );
+      if (!reason || reason.trim().length < 3) return;
+      try {
+        await C.apiFetch(`/api/counselor/reports/${encodeURIComponent(state.selectedCaseCode)}`, {
+          method: 'DELETE',
+          body: JSON.stringify({ reason: reason.trim() }),
+        });
+        C.showToast('Đã xóa mềm hồ sơ khỏi hàng đợi và niêm phong vào Evidence Vault.', 'success');
+        state.selectedCaseCode = null;
+        await refreshDashboard({ preserveQueueScroll: true });
+      } catch (err) {
         C.showToast(err.message, 'error');
       }
     });

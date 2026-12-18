@@ -16,6 +16,8 @@
     lastCreatedPin: '',
     activeTrackerCode: null,
     activeTrackerPin: '',
+    activeTrackerStatus: 'NEW',
+    selectedFeedbackRating: 5,
     lastTrackerMessagesSig: '',
     trackerRequestSeq: 0,
     trackerPendingExplicit: 0,
@@ -1074,10 +1076,11 @@
       const displayCode = report.caseCode || 'Hồ sơ ẩn danh';
       document.getElementById('tracker-ticket-code').textContent = displayCode;
 
-      const statusMeta = C.STATUS_META[report.status] || C.STATUS_META.pending;
+      const statusMeta = C.STATUS_META[report.status] || C.STATUS_META.NEW;
       const statusBadge = document.getElementById('tracker-status-badge');
       statusBadge.className = `status-pill ${statusMeta.cls}`;
       statusBadge.textContent = statusMeta.label;
+      state.activeTrackerStatus = report.status || 'NEW';
 
       const riskMeta = C.RISK_META[report.riskLevel] || C.RISK_META[1];
       const riskBadge = document.getElementById('tracker-risk-badge');
@@ -1115,6 +1118,14 @@
       } else {
         if (evImg.getAttribute('src')) evImg.removeAttribute('src');
         evWrap.hidden = true;
+      }
+
+      const resolvedBanner = document.getElementById('tracker-resolved-banner');
+      const reopenFormEl = document.getElementById('student-reopen-form');
+      if (resolvedBanner) {
+        const isResolved = report.status === 'RESOLVED';
+        resolvedBanner.hidden = !isResolved;
+        if (!isResolved && reopenFormEl) reopenFormEl.hidden = true;
       }
 
       const lockedAlert = document.getElementById('tracker-chat-locked-alert');
@@ -1259,6 +1270,196 @@
         state.trackerSendingMessage = false;
         replyBtn.disabled = false;
         replyInput.focus();
+      }
+    });
+
+    function clearStudentTrackerSession(noticeMessage) {
+      state.activeTrackerCode = null;
+      state.activeTrackerPin = '';
+      state.activeTrackerStatus = 'NEW';
+      state.lastTrackerMessagesSig = '';
+      try {
+        sessionStorage.removeItem('safeschool_last_token');
+      } catch {
+        // Ignore storage errors
+      }
+      if (lookupInput) lookupInput.value = '';
+      if (lookupPinInput) lookupPinInput.value = '';
+      const msgList = document.getElementById('student-messages-list');
+      if (msgList) msgList.textContent = '';
+      const resolvedBanner = document.getElementById('tracker-resolved-banner');
+      if (resolvedBanner) resolvedBanner.hidden = true;
+      const detailEl = document.getElementById('tracker-detail');
+      const emptyEl = document.getElementById('tracker-empty-state');
+      const errEl = document.getElementById('lookup-error');
+      if (detailEl) detailEl.hidden = true;
+      if (emptyEl) emptyEl.hidden = false;
+      if (errEl && noticeMessage) {
+        C.setInlineAlert(errEl, '');
+      }
+      if (noticeMessage) {
+        C.showToast(noticeMessage, 'success');
+      }
+    }
+
+    // Reopen Case ("Mình vẫn cần hỗ trợ thêm")
+    const reopenBoxBtn = document.getElementById('btn-open-reopen-box');
+    const reopenForm = document.getElementById('student-reopen-form');
+    const reopenInput = document.getElementById('student-reopen-input');
+    const cancelReopenBtn = document.getElementById('btn-cancel-reopen');
+    const submitReopenBtn = document.getElementById('btn-submit-reopen');
+
+    reopenBoxBtn?.addEventListener('click', () => {
+      if (reopenForm) {
+        reopenForm.hidden = false;
+        reopenInput?.focus();
+      }
+    });
+    cancelReopenBtn?.addEventListener('click', () => {
+      if (reopenForm) reopenForm.hidden = true;
+    });
+
+    reopenForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!state.activeTrackerCode) return;
+      const content = reopenInput?.value.trim() || '';
+      if (!content) {
+        C.showToast('Vui lòng nhập nội dung bạn cần hỗ trợ thêm.', 'error');
+        reopenInput?.focus();
+        return;
+      }
+      if (submitReopenBtn) submitReopenBtn.disabled = true;
+      try {
+        await C.apiFetch('/api/student/reopen', {
+          method: 'POST',
+          body: JSON.stringify({
+            tokenId: state.activeTrackerCode,
+            ...(state.activeTrackerPin ? { pin: state.activeTrackerPin } : {}),
+            content,
+          }),
+        });
+        if (reopenInput) reopenInput.value = '';
+        reopenForm.hidden = true;
+        await loadTrackerTicket(state.activeTrackerCode, {
+          pinOverride: state.activeTrackerPin,
+        });
+        C.showToast('Đã mở lại hồ sơ và gửi tin nhắn tới Tổ Tư vấn.', 'success');
+      } catch (err) {
+        C.showToast(err.message, 'error');
+      } finally {
+        if (submitReopenBtn) submitReopenBtn.disabled = false;
+      }
+    });
+
+    // Feedback Dialog ("Xác nhận đã ổn & Đánh giá Tổ tư vấn")
+    const fbDialog = document.getElementById('student-feedback-dialog');
+    const fbForm = document.getElementById('student-feedback-form');
+    const fbStars = document.querySelectorAll('#fb-overall-stars .star-btn');
+    const fbOverallLabel = document.getElementById('fb-overall-label');
+    const fbErr = document.getElementById('fb-error');
+    const fbSubmitBtn = document.getElementById('btn-fb-submit');
+
+    function setFeedbackStars(score) {
+      state.selectedFeedbackRating = Math.max(1, Math.min(5, Number(score) || 5));
+      for (const btn of fbStars) {
+        const starVal = Number(btn.getAttribute('data-star') || 0);
+        btn.classList.toggle('is-selected', starVal <= state.selectedFeedbackRating);
+      }
+      if (fbOverallLabel) fbOverallLabel.textContent = `${state.selectedFeedbackRating}/5 sao`;
+    }
+
+    for (const btn of fbStars) {
+      btn.addEventListener('click', () => {
+        setFeedbackStars(btn.getAttribute('data-star'));
+      });
+    }
+
+    document.getElementById('btn-open-feedback-dialog')?.addEventListener('click', () => {
+      if (!state.activeTrackerCode) return;
+      setFeedbackStars(5);
+      const cmt = document.getElementById('fb-comment-input');
+      if (cmt) cmt.value = '';
+      C.setInlineAlert(fbErr, '');
+      fbDialog?.showModal();
+      C.refreshIcons();
+    });
+
+    fbForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!state.activeTrackerCode) return;
+      C.setInlineAlert(fbErr, '');
+      if (fbSubmitBtn) fbSubmitBtn.disabled = true;
+      try {
+        const speed = Number(document.getElementById('fb-speed-select')?.value || 5);
+        const empathy = Number(document.getElementById('fb-empathy-select')?.value || 5);
+        const helpfulness = Number(document.getElementById('fb-helpfulness-select')?.value || 5);
+        const comment = document.getElementById('fb-comment-input')?.value.trim() || '';
+
+        await C.apiFetch('/api/student/feedback', {
+          method: 'POST',
+          body: JSON.stringify({
+            tokenId: state.activeTrackerCode,
+            ...(state.activeTrackerPin ? { pin: state.activeTrackerPin } : {}),
+            rating: state.selectedFeedbackRating,
+            criteria: { speed, empathy, helpfulness },
+            comment,
+          }),
+        });
+        fbDialog?.close();
+        clearStudentTrackerSession(
+          'Đã gửi đánh giá ẩn danh! Đoạn chat và mã tra cứu đã được xóa khỏi cổng công khai.'
+        );
+      } catch (err) {
+        C.setInlineAlert(fbErr, err.message);
+      } finally {
+        if (fbSubmitBtn) fbSubmitBtn.disabled = false;
+      }
+    });
+
+    // Student 2-step Delete ("Xóa báo cáo & Hủy mã tra cứu")
+    const sdelDialog = document.getElementById('student-delete-dialog');
+    const sdelForm = document.getElementById('student-delete-form');
+    const sdelConfirmCheck = document.getElementById('sdel-confirm-check');
+    const sdelReasonInput = document.getElementById('sdel-reason-input');
+    const sdelErr = document.getElementById('sdel-error');
+    const sdelSubmitBtn = document.getElementById('btn-sdel-submit');
+
+    document.getElementById('btn-open-student-delete')?.addEventListener('click', () => {
+      if (!state.activeTrackerCode) return;
+      if (sdelConfirmCheck) sdelConfirmCheck.checked = false;
+      if (sdelReasonInput) sdelReasonInput.value = '';
+      C.setInlineAlert(sdelErr, '');
+      sdelDialog?.showModal();
+      C.refreshIcons();
+    });
+
+    sdelForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!state.activeTrackerCode) return;
+      C.setInlineAlert(sdelErr, '');
+      if (!sdelConfirmCheck?.checked) {
+        C.setInlineAlert(sdelErr, 'Vui lòng đánh dấu xác nhận 2 bước trước khi xóa vĩnh viễn mã tra cứu.');
+        return;
+      }
+      if (sdelSubmitBtn) sdelSubmitBtn.disabled = true;
+      try {
+        await C.apiFetch('/api/student/delete', {
+          method: 'POST',
+          body: JSON.stringify({
+            tokenId: state.activeTrackerCode,
+            ...(state.activeTrackerPin ? { pin: state.activeTrackerPin } : {}),
+            confirm: true,
+            reason: sdelReasonInput?.value.trim() || '',
+          }),
+        });
+        sdelDialog?.close();
+        clearStudentTrackerSession(
+          'Báo cáo đã được xóa khỏi cổng tra cứu và mã tra cứu đã bị hủy vĩnh viễn.'
+        );
+      } catch (err) {
+        C.setInlineAlert(sdelErr, err.message);
+      } finally {
+        if (sdelSubmitBtn) sdelSubmitBtn.disabled = false;
       }
     });
   }

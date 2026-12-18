@@ -176,7 +176,7 @@ test('Mongoose schemas enforce 3-level risk, valid status/roles, and strict Zero
     riskLevel: 3,
     urgentAlert: true,
     category: 'Đe dọa bạo lực / Tống tiền',
-    status: 'pending',
+    status: 'NEW',
     ip: '192.168.1.1', // strict: true phải loại bỏ hoàn toàn trường PII
     realName: 'Nguyễn Văn A',
     tokenId: 'SS-PLAIN-TEXT-SHOULD-BE-STRIPPED',
@@ -618,7 +618,7 @@ test('Admin/Counselor Portal: JWT Auth, Brute-Force Lockout, Strict RBAC, Level 
     body: { content: 'Cô Lan đã tiếp nhận ca khẩn cấp, em giữ nguyên bằng chứng và gọi cho cô ngay nhé.' },
   });
   assert.equal(counselorReply.status, 201);
-  assert.equal(counselorReply.data.status, 'in_progress');
+  assert.equal(counselorReply.data.status, 'IN_PROGRESS');
   assert.equal(counselorReply.data.message.senderRole, 'COUNSELOR');
 
   // 6. SUPER_ADMIN khóa tài khoản COUNSELOR -> SSE stream nhận account_revoked và COUNSELOR bị chặn ngay cả khi giữ JWT cũ

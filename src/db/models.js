@@ -5,13 +5,39 @@ const mongoose = require('mongoose');
 
 const ALLOWED_GRADES = ['10', '11', '12', 'ANONYMOUS'];
 const ALLOWED_RISK_LEVELS = [1, 2, 3];
-const ALLOWED_STATUSES = ['pending', 'in_progress', 'resolved'];
+const ALLOWED_STATUSES = [
+  'NEW',
+  'IN_PROGRESS',
+  'WAITING_STUDENT',
+  'RESOLVED',
+  'SEALED_ARCHIVE',
+  'DELETED',
+];
+const LEGACY_STATUS_MAP = {
+  pending: 'NEW',
+  in_progress: 'IN_PROGRESS',
+  resolved: 'RESOLVED',
+};
+const SEALED_REASONS = ['STUDENT_RATED_AND_CLOSED', 'STUDENT_DELETED', 'ADMIN_DELETED'];
+const ALLOWED_TIMEFRAMES = ['week', 'month', 'semester', 'all'];
 const ALLOWED_USER_ROLES = ['SUPER_ADMIN', 'COUNSELOR'];
 const ALLOWED_MESSAGE_ROLES = ['STUDENT', 'AI', 'COUNSELOR'];
 const CROCKFORD_SAFE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 const TOKEN_ID_REGEX = /^SS-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}(?:-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}){4,5}$/;
 const CASE_CODE_REGEX = /^CASE-\d{4}-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4,8}$/;
 const TOKEN_HASH_REGEX = /^[0-9a-f]{64}$/;
+
+function normalizeReportStatus(rawStatus, { allowLegacy = false } = {}) {
+  const clean = String(rawStatus || '').trim();
+  if (!clean) return null;
+  const upper = clean.toUpperCase();
+  if (ALLOWED_STATUSES.includes(upper)) return upper;
+  if (allowLegacy) {
+    const mapped = LEGACY_STATUS_MAP[clean.toLowerCase()];
+    if (mapped) return mapped;
+  }
+  return null;
+}
 
 function randomCrockfordChars(length) {
   let out = '';
@@ -112,11 +138,47 @@ const riskHistoryEntrySchema = new mongoose.Schema(
   }
 );
 
+const statusHistoryEntrySchema = new mongoose.Schema(
+  {
+    from: {
+      type: String,
+      enum: [...ALLOWED_STATUSES, null],
+      default: null,
+    },
+    to: {
+      type: String,
+      enum: ALLOWED_STATUSES,
+      required: true,
+    },
+    changedBy: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 64,
+    },
+    reason: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 600,
+    },
+    at: {
+      type: Date,
+      default: Date.now,
+    },
+  },
+  {
+    _id: true,
+    versionKey: false,
+  }
+);
+
 /**
  * Collection: reports
  * Zero-Knowledge & Zero-Identity:
  * - TUYỆT ĐỐI KHÔNG lưu plaintext tokenId, IP, User-Agent, họ tên thật hay SĐT.
  * - Lưu caseCode (CASE-YYYY-XXXXXX) cho Tổ tư vấn và tokenHash (64-hex HMAC-SHA256) cho tra cứu ẩn danh.
+ * - Khi Token Shredding được kích hoạt, tokenHash chuyển thành null (unique + sparse index).
  * - Các trường nội dung nhạy cảm được mã hóa AES-256-GCM trước khi lưu.
  */
 const reportSchema = new mongoose.Schema(
@@ -131,11 +193,18 @@ const reportSchema = new mongoose.Schema(
     },
     tokenHash: {
       type: String,
-      required: true,
+      required: false,
+      default: null,
       unique: true,
+      sparse: true,
       lowercase: true,
       trim: true,
-      match: TOKEN_HASH_REGEX,
+      validate: {
+        validator(val) {
+          return val === null || val === undefined || TOKEN_HASH_REGEX.test(String(val));
+        },
+        message: 'tokenHash phải là null hoặc chuỗi 64 ký tự hex HMAC-SHA256.',
+      },
     },
     pinHash: {
       type: String,
@@ -293,8 +362,12 @@ const reportSchema = new mongoose.Schema(
     status: {
       type: String,
       enum: ALLOWED_STATUSES,
-      default: 'pending',
+      default: 'NEW',
       index: true,
+    },
+    statusHistory: {
+      type: [statusHistoryEntrySchema],
+      default: [],
     },
     assignedCounselor: {
       type: String,
@@ -327,6 +400,88 @@ const reportSchema = new mongoose.Schema(
       type: [riskHistoryEntrySchema],
       default: [],
     },
+    isPublicLookupRevoked: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    revokedAt: {
+      type: Date,
+      default: null,
+    },
+    isSealedEvidence: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    sealedAt: {
+      type: Date,
+      default: null,
+    },
+    sealedReason: {
+      type: String,
+      enum: [...SEALED_REASONS, null],
+      default: null,
+    },
+    evidenceIntegrityHash: {
+      type: String,
+      default: null,
+      lowercase: true,
+      trim: true,
+      validate: {
+        validator(val) {
+          return val === null || val === undefined || TOKEN_HASH_REGEX.test(String(val));
+        },
+        message: 'evidenceIntegrityHash không hợp lệ.',
+      },
+    },
+    deleteProposed: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    deleteProposedBy: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: 64,
+    },
+    deleteProposedReason: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 600,
+    },
+    deleteProposedAt: {
+      type: Date,
+      default: null,
+    },
+    deletedAt: {
+      type: Date,
+      default: null,
+    },
+    deletedBy: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: 64,
+    },
+    deletedReason: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 600,
+    },
+    studentRated: {
+      type: Boolean,
+      default: false,
+    },
+    ratingScore: {
+      type: Number,
+      min: 1,
+      max: 5,
+      default: null,
+    },
   },
   {
     collection: 'reports',
@@ -338,6 +493,7 @@ const reportSchema = new mongoose.Schema(
 
 reportSchema.index({ riskLevel: -1, createdAt: -1 });
 reportSchema.index({ status: 1, riskLevel: -1, createdAt: -1 });
+reportSchema.index({ isSealedEvidence: 1, status: 1, riskLevel: -1, createdAt: -1 });
 reportSchema.index({ createdAt: -1 });
 
 /**
@@ -548,25 +704,98 @@ auditLogSchema.pre('save', function preSaveImmutableAudit() {
   }
 });
 
+const counselorFeedbackSchema = new mongoose.Schema(
+  {
+    caseCode: {
+      type: String,
+      required: true,
+      unique: true,
+      uppercase: true,
+      trim: true,
+      match: CASE_CODE_REGEX,
+    },
+    counselorId: {
+      type: String,
+      default: null,
+      trim: true,
+      index: true,
+    },
+    counselorUsername: {
+      type: String,
+      default: null,
+      trim: true,
+      lowercase: true,
+      index: true,
+    },
+    counselorName: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    rating: {
+      type: Number,
+      required: true,
+      min: 1,
+      max: 5,
+    },
+    criteria: {
+      speed: { type: Number, required: true, min: 1, max: 5 },
+      empathy: { type: Number, required: true, min: 1, max: 5 },
+      helpfulness: { type: Number, required: true, min: 1, max: 5 },
+    },
+    commentEncrypted: {
+      type: String,
+      default: '',
+      maxlength: 8000,
+    },
+    responseTimeMinutes: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
+    createdAt: {
+      type: Date,
+      default: Date.now,
+      index: true,
+    },
+  },
+  {
+    collection: 'counselor_feedbacks',
+    timestamps: false,
+    strict: true,
+    versionKey: false,
+  }
+);
+
+counselorFeedbackSchema.index({ counselorUsername: 1, createdAt: -1 });
+counselorFeedbackSchema.index({ createdAt: -1 });
+
 const ReportModel = mongoose.models.Report || mongoose.model('Report', reportSchema);
 const MessageModel = mongoose.models.Message || mongoose.model('Message', messageSchema);
 const UserModel = mongoose.models.User || mongoose.model('User', userSchema);
 const AuditLogModel = mongoose.models.AuditLog || mongoose.model('AuditLog', auditLogSchema);
+const CounselorFeedbackModel =
+  mongoose.models.CounselorFeedback || mongoose.model('CounselorFeedback', counselorFeedbackSchema);
 
 module.exports = {
   ALLOWED_GRADES,
   ALLOWED_RISK_LEVELS,
   ALLOWED_STATUSES,
+  LEGACY_STATUS_MAP,
+  SEALED_REASONS,
+  ALLOWED_TIMEFRAMES,
   ALLOWED_USER_ROLES,
   ALLOWED_MESSAGE_ROLES,
   CROCKFORD_SAFE_ALPHABET,
   TOKEN_ID_REGEX,
   CASE_CODE_REGEX,
   TOKEN_HASH_REGEX,
+  normalizeReportStatus,
   generateTokenId,
   generateCaseCode,
   ReportModel,
   MessageModel,
   UserModel,
   AuditLogModel,
+  CounselorFeedbackModel,
 };

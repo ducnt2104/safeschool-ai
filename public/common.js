@@ -25,9 +25,15 @@
   };
 
   const STATUS_META = {
-    pending: { label: 'Chờ tiếp nhận', cls: 'status-pending' },
-    in_progress: { label: 'Đang hỗ trợ', cls: 'status-in_progress' },
-    resolved: { label: 'Đã giải quyết', cls: 'status-resolved' },
+    NEW: { label: 'Chờ xử lý', cls: 'status-new' },
+    IN_PROGRESS: { label: 'Đang xử lý', cls: 'status-in_progress' },
+    WAITING_STUDENT: { label: 'Chờ học sinh phản hồi', cls: 'status-waiting_student' },
+    RESOLVED: { label: 'Đã xử lý', cls: 'status-resolved' },
+    SEALED_ARCHIVE: { label: 'Đã niêm phong bằng chứng', cls: 'status-sealed_archive' },
+    DELETED: { label: 'Đã đóng / Xóa mềm', cls: 'status-deleted' },
+    pending: { label: 'Chờ xử lý', cls: 'status-new' },
+    in_progress: { label: 'Đang xử lý', cls: 'status-in_progress' },
+    resolved: { label: 'Đã xử lý', cls: 'status-resolved' },
   };
 
   const GRADE_META = {

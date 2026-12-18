@@ -16,8 +16,10 @@ const {
   TOKEN_ID_REGEX,
   CASE_CODE_REGEX,
   ALLOWED_STATUSES,
+  ALLOWED_TIMEFRAMES,
   ALLOWED_RISK_LEVELS,
   ALLOWED_USER_ROLES,
+  normalizeReportStatus,
 } = require('./src/db/models');
 const { createApiKeyPool, parseGeminiApiKeys } = require('./src/services/apiKeyPool');
 const { createOcrService } = require('./src/services/ocr');
@@ -146,11 +148,78 @@ const MessageInputSchema = z.object({
     .min(1, 'Vui lòng nhập nội dung tin nhắn.')
     .max(4000, 'Tin nhắn tối đa 4.000 ký tự.'),
   askAi: z.boolean().optional().default(false),
+  markWaitingStudent: z.boolean().optional().default(false),
   hp_website: z.string().max(500).optional().default(''),
 });
 
 const StatusUpdateSchema = z.object({
   status: z.enum(ALLOWED_STATUSES),
+  reason: z.string().trim().max(600).optional().default(''),
+});
+
+const StudentReopenSchema = z.object({
+  tokenId: z.string().trim().min(5, 'Vui lòng nhập Mã Tra Cứu hợp lệ.').max(64),
+  pin: z.string().trim().max(16).optional().nullable(),
+  content: z
+    .string()
+    .trim()
+    .min(1, 'Vui lòng nhập nội dung bạn cần hỗ trợ thêm.')
+    .max(4000, 'Nội dung tối đa 4.000 ký tự.'),
+  hp_website: z.string().max(500).optional().default(''),
+});
+
+const StudentFeedbackSchema = z.object({
+  tokenId: z.string().trim().min(5, 'Vui lòng nhập Mã Tra Cứu hợp lệ.').max(64),
+  pin: z.string().trim().max(16).optional().nullable(),
+  rating: z.coerce.number().int().min(1, 'Vui lòng chọn số sao từ 1 đến 5.').max(5),
+  criteria: z
+    .object({
+      speed: z.coerce.number().int().min(1).max(5).default(5),
+      empathy: z.coerce.number().int().min(1).max(5).default(5),
+      helpfulness: z.coerce.number().int().min(1).max(5).default(5),
+    })
+    .optional(),
+  comment: z.string().trim().max(1500, 'Lời nhắn góp ý tối đa 1.500 ký tự.').optional().default(''),
+  hp_website: z.string().max(500).optional().default(''),
+});
+
+const StudentDeleteSchema = z.object({
+  tokenId: z.string().trim().min(5, 'Vui lòng nhập Mã Tra Cứu hợp lệ.').max(64),
+  pin: z.string().trim().max(16).optional().nullable(),
+  confirm: z
+    .boolean()
+    .refine((val) => val === true, 'Vui lòng xác nhận 2 bước để xóa báo cáo & hủy mã tra cứu.'),
+  reason: z.string().trim().max(400).optional().default(''),
+  hp_website: z.string().max(500).optional().default(''),
+});
+
+const DeleteProposalSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(3, 'Vui lòng nhập lý do đề xuất xóa (tối thiểu 3 ký tự).')
+    .max(600),
+});
+
+const AdminSoftDeleteSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(3, 'Vui lòng nhập lý do xóa mềm hồ sơ (tối thiểu 3 ký tự).')
+    .max(600),
+});
+
+const VaultUnsealSchema = z.object({
+  password: z.string().min(1, 'Vui lòng nhập mật khẩu xác thực Tổ trưởng.').max(128),
+  reason: z
+    .string()
+    .trim()
+    .min(15, 'Lý do mở niêm phong bằng chứng phải có tối thiểu 15 ký tự.')
+    .max(800),
+});
+
+const LeaderboardQuerySchema = z.object({
+  timeframe: z.enum(ALLOWED_TIMEFRAMES).optional().default('all'),
 });
 
 const AssignCaseSchema = z.object({
@@ -2123,7 +2192,7 @@ function createApp(options = {}) {
         ok: false,
         status: 404,
         code: 'NOT_FOUND',
-        error: 'Không tìm thấy hồ sơ với mã bí mật này.',
+        error: 'Mã tra cứu không tồn tại hoặc đã được xóa để bảo vệ quyền riêng tư.',
       };
     }
 
@@ -2404,6 +2473,265 @@ function createApp(options = {}) {
 
   app.post('/api/reports/:tokenId/messages', handleStudentPostMessage);
   app.post('/api/tickets/:code/messages', handleStudentPostMessage);
+
+  // Mở lại ca khi học sinh cần hỗ trợ thêm (RESOLVED -> IN_PROGRESS)
+  app.post('/api/student/reopen', async (req, res, next) => {
+    const parsed = StudentReopenSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: parsed.error.issues[0]?.message || 'Thông tin mở lại hồ sơ không hợp lệ.',
+      });
+    }
+    if (String(parsed.data.hp_website || '').trim()) {
+      return res.status(400).json({ ok: false, code: 'BOT_DETECTED', error: 'Yêu cầu không hợp lệ.' });
+    }
+
+    const cleanContent = sanitizeXssText(parsed.data.content).trim();
+    if (!cleanContent) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: 'Vui lòng nhập nội dung cần hỗ trợ thêm.',
+      });
+    }
+
+    const layer1Scan = scanPromptInjection({ message: cleanContent });
+    if (layer1Scan.blocked) {
+      localGuard.recordBlocked?.('blockedPromptInjection');
+      return res.status(400).json({
+        ok: false,
+        code: 'PROMPT_INJECTION_BLOCKED',
+        is_off_topic: true,
+        suspected_injection: true,
+        error: STANDARD_REFUSAL_MESSAGE,
+      });
+    }
+
+    const guardRes = localGuard.evaluate({
+      req,
+      kind: 'message',
+      text: cleanContent,
+      hpValue: parsed.data.hp_website,
+      allowShortReply: true,
+    });
+    if (!guardRes.allowed) {
+      return sendGuardRejection(res, guardRes);
+    }
+
+    try {
+      const access = await resolveStudentAccess(req, parsed.data.tokenId, parsed.data.pin || '');
+      if (!access.ok) {
+        return sendStudentAccessError(res, access);
+      }
+      if (access.report.isChatLocked) {
+        return res.status(403).json({
+          ok: false,
+          code: 'CASE_CHAT_LOCKED',
+          error:
+            access.report.lockedReason ||
+            'Kênh trao đổi của hồ sơ này đã được Tổ tư vấn tạm khóa.',
+        });
+      }
+
+      const caseCode = access.report.caseCode;
+      const result = await db.reopenCaseByStudent(caseCode, {
+        content: cleanContent,
+        reason: 'Học sinh cần hỗ trợ thêm (Reopen Case)',
+      });
+      if (!result) {
+        return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ.' });
+      }
+
+      await safeAuditLog({
+        actorRole: 'STUDENT',
+        actorUsername: 'STUDENT_ANON',
+        action: 'STUDENT_REOPEN_CASE',
+        targetCaseCode: caseCode,
+      });
+      broadcastCounselorEvent('case_reopened', {
+        caseCode,
+        status: result.report.status,
+        updatedAt: result.report.updatedAt,
+      });
+      broadcastCounselorEvent('student_message', {
+        caseCode,
+        status: result.report.status,
+        updatedAt: result.report.updatedAt,
+      });
+
+      return res.json({
+        ok: true,
+        report: sanitizeReportForStudent(result.report),
+        message: result.message,
+      });
+    } catch (err) {
+      if (err.status) {
+        return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+      }
+      return next(err);
+    }
+  });
+
+  // Học sinh gửi đánh giá chất lượng tư vấn -> Token Shredding + Sealed Evidence Vault
+  app.post('/api/student/feedback', async (req, res, next) => {
+    const parsed = StudentFeedbackSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: parsed.error.issues[0]?.message || 'Dữ liệu đánh giá không hợp lệ.',
+      });
+    }
+    if (String(parsed.data.hp_website || '').trim()) {
+      return res.status(400).json({ ok: false, code: 'BOT_DETECTED', error: 'Yêu cầu không hợp lệ.' });
+    }
+
+    const cleanComment = sanitizeXssText(parsed.data.comment || '').trim();
+    if (cleanComment) {
+      const inj = scanPromptInjection({ text: cleanComment });
+      if (inj.blocked) {
+        localGuard.recordBlocked?.('blockedPromptInjection');
+        return res.status(400).json({
+          ok: false,
+          code: 'PROMPT_INJECTION_BLOCKED',
+          error: STANDARD_REFUSAL_MESSAGE,
+        });
+      }
+      const guardRes = localGuard.evaluate({
+        req,
+        kind: 'message',
+        text: cleanComment,
+        hpValue: parsed.data.hp_website,
+        allowShortReply: true,
+      });
+      if (!guardRes.allowed) {
+        return sendGuardRejection(res, guardRes);
+      }
+    } else {
+      const rateCheck = localGuard.checkRateLimitOnly(req, 'message');
+      if (!rateCheck.allowed) {
+        return sendGuardRejection(res, rateCheck);
+      }
+    }
+
+    try {
+      const access = await resolveStudentAccess(req, parsed.data.tokenId, parsed.data.pin || '');
+      if (!access.ok) {
+        return sendStudentAccessError(res, access);
+      }
+
+      const caseCode = access.report.caseCode;
+      const rating = Number(parsed.data.rating);
+      const criteria = parsed.data.criteria || {
+        speed: rating,
+        empathy: rating,
+        helpfulness: rating,
+      };
+
+      const result = await db.submitStudentFeedback(caseCode, {
+        rating,
+        criteria,
+        comment: cleanComment,
+        tokenPepper,
+      });
+      if (!result) {
+        return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ.' });
+      }
+
+      await safeAuditLog({
+        actorRole: 'STUDENT',
+        actorUsername: 'STUDENT_ANON',
+        action: 'STUDENT_RATED_SEAL',
+        targetCaseCode: caseCode,
+        metadata: { rating, sealedReason: 'STUDENT_RATED_AND_CLOSED' },
+      });
+      broadcastCounselorEvent('case_sealed', {
+        caseCode,
+        status: 'SEALED_ARCHIVE',
+        sealedReason: 'STUDENT_RATED_AND_CLOSED',
+      });
+
+      return res.status(201).json({
+        ok: true,
+        sealed: true,
+        tokenShredded: true,
+        caseCode,
+        feedback: result.feedback,
+        message:
+          'Cảm ơn bạn đã gửi đánh giá! Đoạn chat và mã tra cứu đã bị hủy vĩnh viễn khỏi cổng công khai và niêm phong an toàn.',
+      });
+    } catch (err) {
+      if (err.status) {
+        return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+      }
+      return next(err);
+    }
+  });
+
+  // Học sinh chủ động xóa báo cáo -> Cryptographic Token Shredding + Sealed Evidence Vault
+  app.post('/api/student/delete', async (req, res, next) => {
+    const parsed = StudentDeleteSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: parsed.error.issues[0]?.message || 'Yêu cầu xóa báo cáo không hợp lệ.',
+      });
+    }
+    if (String(parsed.data.hp_website || '').trim()) {
+      return res.status(400).json({ ok: false, code: 'BOT_DETECTED', error: 'Yêu cầu không hợp lệ.' });
+    }
+
+    try {
+      const access = await resolveStudentAccess(req, parsed.data.tokenId, parsed.data.pin || '');
+      if (!access.ok) {
+        return sendStudentAccessError(res, access);
+      }
+
+      const caseCode = access.report.caseCode;
+      const cleanReason = sanitizeXssText(parsed.data.reason || '').trim();
+      const sealed = await db.sealAndShredCase(caseCode, {
+        sealedReason: 'STUDENT_DELETED',
+        nextStatus: 'DELETED',
+        actor: 'STUDENT',
+        reason: cleanReason || 'Học sinh chủ động xóa báo cáo & hủy mã tra cứu',
+        tokenPepper,
+      });
+      if (!sealed) {
+        return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ.' });
+      }
+
+      await safeAuditLog({
+        actorRole: 'STUDENT',
+        actorUsername: 'STUDENT_ANON',
+        action: 'STUDENT_DELETED_SEAL',
+        targetCaseCode: caseCode,
+        metadata: { sealedReason: 'STUDENT_DELETED' },
+      });
+      broadcastCounselorEvent('case_sealed', {
+        caseCode,
+        status: 'DELETED',
+        sealedReason: 'STUDENT_DELETED',
+      });
+
+      return res.json({
+        ok: true,
+        deleted: true,
+        sealed: true,
+        tokenShredded: true,
+        caseCode,
+        message:
+          'Báo cáo đã được xóa khỏi cổng tra cứu, mã tra cứu đã bị hủy vĩnh viễn và bằng chứng được niêm phong an toàn.',
+      });
+    } catch (err) {
+      if (err.status) {
+        return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+      }
+      return next(err);
+    }
+  });
 
   // ==================== TRỢ LÝ AI SƠ CỨU TÂM LÝ 24/7 (CHAT) ====================
   function validateAndGuardChatRequest(req) {
@@ -2987,7 +3315,7 @@ function createApp(options = {}) {
             ? '__INVALID__'
             : req.query.status.trim() === ''
               ? undefined
-              : req.query.status.trim().toLowerCase();
+              : normalizeReportStatus(req.query.status, { allowLegacy: true }) || '__INVALID__';
       const rawRisk =
         req.query.riskLevel === undefined
           ? undefined
@@ -3072,19 +3400,28 @@ function createApp(options = {}) {
     const caseCode = extractValidCaseCode(req.params.caseCode || req.params.tokenId || req.params.code);
     if (!caseCode) return sendInvalidCaseCode(res);
 
+    const normalizedInputStatus = normalizeReportStatus(req.body?.status, { allowLegacy: false });
     const parsed = StatusUpdateSchema.safeParse({
-      status: String(req.body?.status || '').trim().toLowerCase(),
+      status: normalizedInputStatus || String(req.body?.status || '').trim().toUpperCase(),
+      reason: req.body?.reason,
     });
-    if (!parsed.success) {
+    if (!parsed.success || parsed.data.status === 'SEALED_ARCHIVE' || parsed.data.status === 'DELETED') {
       return res.status(400).json({
         ok: false,
         code: 'VALIDATION_ERROR',
-        error: 'Trạng thái cập nhật không hợp lệ (pending, in_progress, resolved).',
+        error: 'Trạng thái cập nhật không hợp lệ (chỉ nhận NEW, IN_PROGRESS, WAITING_STUDENT, RESOLVED).',
       });
     }
+    const cleanReason = sanitizeXssText(parsed.data.reason || '').trim();
 
     try {
-      const updated = await db.updateReportStatus(caseCode, parsed.data.status, req.user.username);
+      const updated = await db.updateReportStatus(
+        caseCode,
+        parsed.data.status,
+        req.user.username,
+        req.user.fullName,
+        { reason: cleanReason }
+      );
       if (!updated) {
         return res.status(404).json({
           ok: false,
@@ -3098,7 +3435,7 @@ function createApp(options = {}) {
         actorRole: req.user.role,
         action: 'UPDATE_STATUS',
         targetCaseCode: caseCode,
-        metadata: { status: updated.status },
+        metadata: { status: updated.status, reason: cleanReason },
       });
       broadcastCounselorEvent('status_changed', {
         caseCode: updated.caseCode,
@@ -3106,6 +3443,9 @@ function createApp(options = {}) {
       });
       return res.json({ ok: true, report: updated, ticket: updated });
     } catch (err) {
+      if (err.status) {
+        return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+      }
       return next(err);
     }
   }
@@ -3151,6 +3491,7 @@ function createApp(options = {}) {
         senderLabel: `${req.user.fullName} (${rolePrefix})`,
         counselorUsername: req.user.username,
         counselorName: req.user.fullName,
+        markWaitingStudent: Boolean(parsed.data.markWaitingStudent),
       });
       if (!added) {
         return res.status(404).json({
@@ -3504,6 +3845,254 @@ function createApp(options = {}) {
           lockedBy: updated.lockedBy,
         });
         return res.json({ ok: true, report: updated, ticket: updated });
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  // Tư vấn viên đề xuất xóa ca (Spam/Rác) -> chỉ Tổ trưởng (SUPER_ADMIN) mới có quyền xóa mềm
+  app.post(
+    '/api/counselor/reports/:caseCode/propose-delete',
+    requireAuth,
+    requirePasswordChanged,
+    async (req, res, next) => {
+      const caseCode = extractValidCaseCode(req.params.caseCode);
+      if (!caseCode) return sendInvalidCaseCode(res);
+      const parsed = DeleteProposalSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: parsed.error.issues[0]?.message || 'Lý do đề xuất xóa không hợp lệ.',
+        });
+      }
+      const cleanReason = sanitizeXssText(parsed.data.reason).trim();
+      if (cleanReason.length < 3) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: 'Lý do đề xuất xóa phải có ít nhất 3 ký tự.',
+        });
+      }
+
+      try {
+        const updated = await db.proposeDeleteCase(caseCode, {
+          proposedBy: req.user.username,
+          reason: cleanReason,
+        });
+        if (!updated) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ.' });
+        }
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'PROPOSE_DELETE_CASE',
+          targetCaseCode: caseCode,
+          metadata: { reason: cleanReason },
+        });
+        broadcastCounselorEvent('case_updated', {
+          caseCode,
+          deleteProposed: true,
+          deleteProposedBy: req.user.username,
+        });
+        return res.json({ ok: true, report: updated, ticket: updated });
+      } catch (err) {
+        if (err.status) {
+          return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+        }
+        return next(err);
+      }
+    }
+  );
+
+  // Chỉ SUPER_ADMIN được phép xóa mềm hồ sơ Spam/Rác khỏi danh sách làm việc chính
+  app.delete(
+    '/api/counselor/reports/:caseCode',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (req, res, next) => {
+      const caseCode = extractValidCaseCode(req.params.caseCode);
+      if (!caseCode) return sendInvalidCaseCode(res);
+      const parsed = AdminSoftDeleteSchema.safeParse({
+        reason: req.body?.reason ?? req.query?.reason ?? '',
+      });
+      if (!parsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: parsed.error.issues[0]?.message || 'Vui lòng nhập lý do xóa mềm (tối thiểu 3 ký tự).',
+        });
+      }
+      const cleanReason = sanitizeXssText(parsed.data.reason).trim();
+      if (cleanReason.length < 3) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: 'Lý do xóa mềm phải có ít nhất 3 ký tự.',
+        });
+      }
+
+      try {
+        const deletedReport = await db.softDeleteCaseByAdmin(caseCode, {
+          adminUsername: req.user.username,
+          reason: cleanReason,
+          tokenPepper,
+        });
+        if (!deletedReport) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ.' });
+        }
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'ADMIN_SOFT_DELETE_CASE',
+          targetCaseCode: caseCode,
+          metadata: { reason: cleanReason },
+        });
+        broadcastCounselorEvent('case_sealed', {
+          caseCode,
+          status: 'DELETED',
+          sealedReason: 'ADMIN_DELETED',
+        });
+        return res.json({
+          ok: true,
+          deleted: true,
+          sealed: true,
+          report: deletedReport,
+          ticket: deletedReport,
+        });
+      } catch (err) {
+        if (err.status) {
+          return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+        }
+        return next(err);
+      }
+    }
+  );
+
+  // ==================== BẢNG XẾP HẠNG TỔ TƯ VẤN (BAYESIAN LEADERBOARD) ====================
+  app.get('/api/admin/leaderboard', requireAuth, requirePasswordChanged, async (req, res, next) => {
+    const qParsed = LeaderboardQuerySchema.safeParse({
+      timeframe: typeof req.query.timeframe === 'string' ? req.query.timeframe.trim() : undefined,
+    });
+    if (!qParsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: 'Khung thời gian bảng xếp hạng không hợp lệ (week, month, semester, all).',
+      });
+    }
+    try {
+      const data = await db.getCounselorLeaderboard({
+        timeframe: qParsed.data.timeframe,
+        viewerRole: req.user.role,
+        viewerUsername: req.user.username,
+      });
+      return res.json({ ok: true, ...data });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // ==================== KHO NIÊM PHONG BẰNG CHỨNG (BREAK-GLASS - CHỈ SUPER_ADMIN) ====================
+  app.get(
+    '/api/admin/vault',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (_req, res, next) => {
+      try {
+        const cases = await db.listSealedVaultCases();
+        return res.json({ ok: true, cases });
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/vault/:caseCode/unseal',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (req, res, next) => {
+      const caseCode = extractValidCaseCode(req.params.caseCode);
+      if (!caseCode) return sendInvalidCaseCode(res);
+
+      const parsed = VaultUnsealSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error:
+            parsed.error.issues[0]?.message ||
+            'Cần mật khẩu Tổ trưởng và lý do mở niêm phong tối thiểu 15 ký tự.',
+        });
+      }
+
+      const cleanReason = sanitizeXssText(parsed.data.reason).trim();
+      if (cleanReason.length < 15) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INSUFFICIENT_REASON',
+          error: 'Lý do mở niêm phong bằng chứng phải có tối thiểu 15 ký tự.',
+        });
+      }
+
+      try {
+        const liveUser = await db.getUserByUsername(req.user.username);
+        if (!liveUser || !liveUser.passwordHash) {
+          return res.status(401).json({
+            ok: false,
+            code: 'REAUTH_FAILED',
+            error: 'Không thể xác thực tài khoản Tổ trưởng.',
+          });
+        }
+        const pwOk = await verifyPassword(parsed.data.password, liveUser.passwordHash);
+        if (!pwOk) {
+          await safeAuditLog({
+            actorId: req.user.id,
+            actorUsername: req.user.username,
+            actorRole: req.user.role,
+            action: 'UNSEAL_EVIDENCE_DENIED',
+            targetCaseCode: caseCode,
+            metadata: { reason: 'WRONG_PASSWORD' },
+          });
+          return res.status(401).json({
+            ok: false,
+            code: 'REAUTH_FAILED',
+            error: 'Mật khẩu xác thực Tổ trưởng không chính xác.',
+          });
+        }
+
+        const result = await db.unsealVaultCase(caseCode, { tokenPepper });
+        if (!result) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ trong kho.' });
+        }
+
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'UNSEAL_EVIDENCE_VIEW',
+          targetCaseCode: caseCode,
+          metadata: {
+            reason: cleanReason,
+            integrityValid: result.integrity.valid,
+            tamperDetected: result.integrity.tamperDetected,
+          },
+        });
+
+        return res.json({
+          ok: true,
+          report: result.report,
+          messages: result.messages,
+          integrity: result.integrity,
+          reasonRecorded: cleanReason,
+        });
       } catch (err) {
         return next(err);
       }
