@@ -24,6 +24,8 @@ function isNativeLoaded() {
     nativeBinding &&
       typeof nativeBinding.inspectAndHashImage === 'function' &&
       typeof nativeBinding.preprocessImageForOcr === 'function' &&
+      typeof nativeBinding.processImageSinglePass === 'function' &&
+      typeof nativeBinding.analyzeLocalTriageNative === 'function' &&
       typeof nativeBinding.hammingDistanceHex === 'function' &&
       typeof nativeBinding.computeSimhash64 === 'function' &&
       typeof nativeBinding.generateSecureTokenNative === 'function' &&

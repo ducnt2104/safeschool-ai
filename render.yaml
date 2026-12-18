@@ -5,7 +5,7 @@ services:
     dockerfilePath: ./Dockerfile
     plan: free
     region: singapore
-    healthCheckPath: /api/health
+    healthCheckPath: /healthz
     autoDeploy: true
     envVars:
       - key: NODE_ENV
@@ -40,3 +40,13 @@ services:
       # Bounded native Rust thread concurrency semaphore (keep <= 2 on 512MB Render plans)
       - key: NATIVE_CONCURRENCY_LIMIT
         value: "2"
+      # Persistent OCR worker pool size & fast-fail Cloud AI timeout
+      - key: OCR_WORKER_POOL_SIZE
+        value: "1"
+      - key: AI_TIMEOUT_MS
+        value: "7000"
+      # Public URL used inside Level-3 Telegram/Email emergency alerts (Zero Content Leak)
+      - key: APP_URL
+        sync: false
+      # Optional Level-3 Emergency Alerts (set on Render Dashboard if using Telegram / Email):
+      # TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, RESEND_API_KEY or SMTP_HOST/PORT/USER/PASS, ALERT_EMAIL_TO, ALERT_EMAIL_FROM

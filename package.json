@@ -9,7 +9,7 @@
     "db:init": "node database.js",
     "build:css": "tailwindcss -i ./src/tailwind-input.css -o ./public/tailwind.css --minify",
     "build:native": "node native_core/build.js",
-    "test": "node --test tests/api.test.js tests/security_and_core.test.js tests/anonymity_and_admin.test.js tests/workflow_vault_leaderboard.test.js"
+    "test": "node --test tests/api.test.js tests/security_and_core.test.js tests/anonymity_and_admin.test.js tests/workflow_vault_leaderboard.test.js tests/ocr_speed_and_features.test.js"
   },
   "engines": {
     "node": ">=22.0.0"
@@ -40,6 +40,7 @@
     "jsonwebtoken": "^9.0.3",
     "lucide": "^0.511.0",
     "mongoose": "^9.13.6",
+    "nodemailer": "^10.6.7",
     "sharp": "^0.35.6",
     "tesseract.js": "^7.0.0",
     "zod": "^3.24.2"

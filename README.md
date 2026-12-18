@@ -67,7 +67,7 @@ npm start
 
 ### Kiểm thử tự động
 
-Chạy đầy đủ cả 4 bộ kiểm thử (`tests/api.test.js`, `tests/security_and_core.test.js`, `tests/anonymity_and_admin.test.js`, `tests/workflow_vault_leaderboard.test.js`):
+Chạy đầy đủ cả 5 bộ kiểm thử (`tests/api.test.js`, `tests/security_and_core.test.js`, `tests/anonymity_and_admin.test.js`, `tests/workflow_vault_leaderboard.test.js`, `tests/ocr_speed_and_features.test.js`):
 
 ```bash
 npm test
@@ -77,7 +77,7 @@ npm test
 
 ## Triển khai Docker & Render (`Dockerfile` + `render.yaml`)
 
-Dự án cung cấp sẵn `Dockerfile` multi-stage (Stage `builder` cài Rust stable biên dịch `native_core` + `npm ci`; Stage `runner` chạy `node:22-bookworm-slim` dưới user non-root `node` với `HEALTHCHECK` trên `/api/health`) và file Render Blueprint `render.yaml` (`runtime: docker`).
+Dự án cung cấp sẵn `Dockerfile` multi-stage (Stage `builder` cài Rust stable biên dịch `native_core` + `npm ci`; Stage `runner` chạy `node:22-bookworm-slim` kèm `tesseract-ocr` + `tesseract-ocr-vie`/`eng` và mô hình local `assets/ocr_models/` dưới user non-root `node` với `HEALTHCHECK` trên `/healthz`) và file Render Blueprint `render.yaml` (`runtime: docker`).
 
 ### Chạy bằng Docker Local
 
@@ -88,7 +88,7 @@ docker run -p 3000:3000 --env-file .env safeschool-ai
 
 ### Triển khai lên Render
 
-1. Push repository lên GitHub và tạo **Blueprint** hoặc **Web Service** (`runtime: docker`, `healthCheckPath: /api/health`) trên [Render](https://render.com) — Render sẽ tự đọc `render.yaml` và `Dockerfile`.
+1. Push repository lên GitHub và tạo **Blueprint** hoặc **Web Service** (`runtime: docker`, `healthCheckPath: /healthz`) trên [Render](https://render.com) — Render sẽ tự đọc `render.yaml` và `Dockerfile`.
 2. Cấu hình các **Environment Variables** bảo mật trên Render Dashboard (tuyệt đối không commit secret vào Git):
 
 | Biến môi trường | Bắt buộc | Mô tả |
@@ -102,6 +102,13 @@ docker run -p 3000:3000 --env-file .env safeschool-ai
 | `DEFAULT_ADMIN_PASS` | Có | Mật khẩu mạnh `SUPER_ADMIN` khởi tạo lần đầu (đặt trên Render Dashboard) |
 | `GEMINI_API_KEYS` | Khuyên dùng | Các Google AI Studio API Key cách nhau bằng `;` |
 | `GEMINI_MODEL` | Tùy chọn | Mặc định `gemini-3.5-flash-lite` |
-| `OCR_ENABLED` | Tùy chọn | `true` (bật Local OCR Tesseract.js `vie+eng`) |
+| `OCR_ENABLED` | Tùy chọn | `true` (bật Local OCR Tesseract + mô hình nhúng `assets/ocr_models/`) |
+| `OCR_WORKER_POOL_SIZE` | Tùy chọn | Số worker giữ nóng trong RAM (Render Free 512MB khuyên dùng `1`) |
+| `AI_TIMEOUT_MS` | Tùy chọn | Fast-fail timeout (ms) mỗi key trước khi xoay vòng / chuyển Local Fallback (mặc định `7000`) |
+| `APP_URL` | Khuyên dùng | URL công khai (vd `https://safeschool-ai.onrender.com`) dùng trong link cảnh báo Mức 3 |
+| `TELEGRAM_BOT_TOKEN` | Tùy chọn | Bot Token Telegram bắn cảnh báo khẩn Mức 3 (Zero Content Leak) |
+| `TELEGRAM_CHAT_ID` | Tùy chọn | Chat ID / Group ID Telegram nhận thông báo Tổ tư vấn |
+| `ALERT_EMAIL_TO` | Tùy chọn | Email nhận cảnh báo Mức 3 (qua `RESEND_API_KEY` hoặc `SMTP_*`) |
+| `RESEND_API_KEY` / `SMTP_*` | Tùy chọn | Cấu hình Resend API hoặc SMTP (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`) |
 | `ALLOWED_ORIGINS` | Khuyên dùng | Danh sách origin hợp lệ cách nhau bằng dấu `,` (vd `https://safeschool-ai.onrender.com`) |
 | `NATIVE_CONCURRENCY_LIMIT` | Tùy chọn | Số tác vụ Rust/OCR song song tối đa (khuyên dùng `2` cho gói 512MB RAM) |

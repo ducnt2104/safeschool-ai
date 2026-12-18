@@ -482,6 +482,11 @@ const reportSchema = new mongoose.Schema(
       max: 5,
       default: null,
     },
+    aiEngine: {
+      type: String,
+      enum: ['CLOUD_GEMINI', 'LOCAL_FALLBACK', 'DEDUP_CACHE', 'LAYER1_GUARD'],
+      default: 'CLOUD_GEMINI',
+    },
   },
   {
     collection: 'reports',
@@ -493,7 +498,9 @@ const reportSchema = new mongoose.Schema(
 
 reportSchema.index({ riskLevel: -1, createdAt: -1 });
 reportSchema.index({ status: 1, riskLevel: -1, createdAt: -1 });
+reportSchema.index({ assignedCounselor: 1, status: 1, createdAt: -1 });
 reportSchema.index({ isSealedEvidence: 1, status: 1, riskLevel: -1, createdAt: -1 });
+reportSchema.index({ isSealedEvidence: 1, sealedAt: -1 });
 reportSchema.index({ createdAt: -1 });
 
 /**
@@ -777,10 +784,13 @@ const AuditLogModel = mongoose.models.AuditLog || mongoose.model('AuditLog', aud
 const CounselorFeedbackModel =
   mongoose.models.CounselorFeedback || mongoose.model('CounselorFeedback', counselorFeedbackSchema);
 
+const ALLOWED_AI_ENGINES = ['CLOUD_GEMINI', 'LOCAL_FALLBACK', 'DEDUP_CACHE', 'LAYER1_GUARD'];
+
 module.exports = {
   ALLOWED_GRADES,
   ALLOWED_RISK_LEVELS,
   ALLOWED_STATUSES,
+  ALLOWED_AI_ENGINES,
   LEGACY_STATUS_MAP,
   SEALED_REASONS,
   ALLOWED_TIMEFRAMES,

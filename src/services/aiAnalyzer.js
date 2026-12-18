@@ -354,13 +354,22 @@ function createGeminiAiRunner({ apiKeyPool, model: configuredModel, clientFactor
     );
     const candidates = activeCandidates.length > 0 ? activeCandidates : uniqueCandidates;
 
+    const baseTimeoutMs = Number(process.env.AI_TIMEOUT_MS) || 8000;
+    const hasMultipleKeys = typeof apiKeyPool?.getKeyCount === 'function' && apiKeyPool.getKeyCount() > 1;
     let lastError;
     for (let idx = 0; idx < candidates.length; idx += 1) {
       const model = candidates[idx];
       const isLast = idx === candidates.length - 1;
       try {
+        const timeoutMs = hasMultipleKeys
+          ? isLast
+            ? Math.min(8000, baseTimeoutMs)
+            : Math.min(4800, baseTimeoutMs)
+          : isLast
+            ? Math.max(8000, baseTimeoutMs)
+            : Math.min(6000, baseTimeoutMs);
         const requestOptions = {
-          timeout_ms: isLast ? 14000 : 6500,
+          timeout_ms: timeoutMs,
           retries: { strategy: 'none' },
         };
         const result = await invokeForModel(model, requestOptions);

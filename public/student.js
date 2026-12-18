@@ -27,6 +27,11 @@
     analyzeAbortController: null,
     chatAbortController: null,
     breathingTimerId: null,
+    calmBreathingRafId: null,
+    calmBreathingRunning: false,
+    calmBreathingElapsedBeforePauseMs: 0,
+    calmBreathingStartedAtMs: 0,
+    calmCyclesCompleted: 0,
     trackerPollTimerId: null,
   };
 
@@ -68,6 +73,9 @@
       state.trackerPollTimerId = null;
     }
     stopBreathingGuide(true);
+    if (typeof stopCalmBreathing === 'function') {
+      stopCalmBreathing(true);
+    }
 
     for (const el of document.querySelectorAll('input, textarea')) {
       if (el.type === 'radio') {
@@ -138,6 +146,7 @@
       analyzer: document.getElementById('panel-analyzer'),
       tracker: document.getElementById('panel-tracker'),
       handbook: document.getElementById('panel-handbook'),
+      'calm-toolkit': document.getElementById('panel-calm-toolkit'),
     };
 
     for (const btn of tabButtons) {
@@ -215,11 +224,24 @@
           });
         };
         img.onload = () => {
-          const maxDim = 1280;
+          const maxDim = 2000;
           let { naturalWidth: width, naturalHeight: height } = img;
           if (!width || !height) {
             width = img.width || maxDim;
             height = img.height || maxDim;
+          }
+
+          // Giữ nguyên ảnh chụp màn hình <= 450KB và <= 2000px để OCR giữ sắc nét 100% dấu tiếng Việt
+          if (file.size <= 450 * 1024 && Math.max(width, height) <= maxDim) {
+            resolve({
+              dataUrl: rawDataUrl,
+              originalBytes: file.size,
+              optimizedBytes: file.size,
+              width,
+              height,
+              durationMs: Math.round(performance.now() - startedAt),
+            });
+            return;
           }
 
           if (width > maxDim || height > maxDim) {
@@ -236,9 +258,9 @@
           ctx.fillRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
 
-          let outUrl = canvas.toDataURL('image/webp', 0.84);
+          let outUrl = canvas.toDataURL('image/webp', 0.9);
           if (!outUrl.startsWith('data:image/webp')) {
-            outUrl = canvas.toDataURL('image/jpeg', 0.84);
+            outUrl = canvas.toDataURL('image/jpeg', 0.9);
           }
 
           const optimizedBytes = Math.round((outUrl.length - outUrl.indexOf(',') - 1) * 0.75);
@@ -412,6 +434,9 @@
     toggleBtn.addEventListener('click', () => {
       if (state.breathingTimerId) {
         stopBreathingGuide(true);
+    if (typeof stopCalmBreathing === 'function') {
+      stopCalmBreathing(true);
+    }
         return;
       }
 
@@ -441,6 +466,163 @@
 
       tick();
       state.breathingTimerId = window.setInterval(tick, 200);
+    });
+  }
+
+  // ==================== GÓC BÌNH TĨNH & TỰ BẢO VỆ (OFFLINE 0-TOKEN TOOLKIT) ====================
+  const CALM_RING_CIRCUMFERENCE = 465;
+  const CALM_CYCLE_TOTAL_MS = 19000; // 4s hít + 7s giữ + 8s thở ra
+
+  function renderCalmBreathingFrame(totalElapsedMs) {
+    const progressEl = document.getElementById('calm-breathing-progress');
+    const orbEl = document.getElementById('calm-orb');
+    const secEl = document.getElementById('calm-orb-seconds');
+    const phaseLabelEl = document.getElementById('calm-orb-phase');
+    const instrEl = document.getElementById('calm-breathing-instruction');
+    const cycleEl = document.getElementById('calm-cycle-count');
+    if (!orbEl) return;
+
+    const completedCycles = Math.floor(Math.max(0, totalElapsedMs) / CALM_CYCLE_TOTAL_MS);
+    if (completedCycles !== state.calmCyclesCompleted) {
+      state.calmCyclesCompleted = completedCycles;
+      if (cycleEl) cycleEl.textContent = String(completedCycles);
+    }
+
+    const cycleMs = Math.max(0, totalElapsedMs) % CALM_CYCLE_TOTAL_MS;
+    const overallFraction = cycleMs / CALM_CYCLE_TOTAL_MS;
+    if (progressEl) {
+      progressEl.setAttribute(
+        'stroke-dashoffset',
+        (CALM_RING_CIRCUMFERENCE * (1 - overallFraction)).toFixed(2)
+      );
+    }
+
+    let phaseCls = 'is-inhale';
+    let phaseTitle = 'Hít vào';
+    let remainingSec = 4;
+    let scale = 1;
+    let instrText = 'Hít vào thật chậm bằng mũi trong 4 giây...';
+
+    if (cycleMs < 4000) {
+      const f = cycleMs / 4000;
+      phaseCls = 'is-inhale';
+      phaseTitle = 'Hít vào';
+      remainingSec = Math.max(1, Math.ceil((4000 - cycleMs) / 1000));
+      scale = 0.94 + 0.24 * f;
+      instrText = 'Hít vào thật chậm bằng mũi, cảm nhận bụng phồng nhẹ (4 giây)...';
+    } else if (cycleMs < 11000) {
+      phaseCls = 'is-hold';
+      phaseTitle = 'Giữ hơi';
+      remainingSec = Math.max(1, Math.ceil((11000 - cycleMs) / 1000));
+      scale = 1.18;
+      instrText = 'Giữ hơi nhẹ nhàng, thả lỏng hai vai và cơ mặt (7 giây)...';
+    } else {
+      const f = (cycleMs - 11000) / 8000;
+      phaseCls = 'is-exhale';
+      phaseTitle = 'Thở ra';
+      remainingSec = Math.max(1, Math.ceil((19000 - cycleMs) / 1000));
+      scale = 1.18 - 0.24 * f;
+      instrText = 'Thở ra êm qua miệng thật chậm, buông hết căng thẳng (8 giây)...';
+    }
+
+    orbEl.className = `calm-orb ${phaseCls}`;
+    orbEl.style.transform = `scale(${scale.toFixed(4)})`;
+    if (secEl) secEl.textContent = `${remainingSec}s`;
+    if (phaseLabelEl) phaseLabelEl.textContent = phaseTitle;
+    if (instrEl && instrEl.textContent !== instrText) {
+      instrEl.textContent = instrText;
+    }
+  }
+
+  function stopCalmBreathing(resetAll = false) {
+    if (state.calmBreathingRafId) {
+      window.cancelAnimationFrame(state.calmBreathingRafId);
+      state.calmBreathingRafId = null;
+    }
+    if (state.calmBreathingRunning) {
+      state.calmBreathingElapsedBeforePauseMs += Math.max(
+        0,
+        performance.now() - state.calmBreathingStartedAtMs
+      );
+      state.calmBreathingRunning = false;
+    }
+
+    const toggleLabel = document.getElementById('calm-toggle-label');
+    if (toggleLabel) {
+      toggleLabel.textContent = resetAll ? 'Bắt đầu hít thở 4-7-8' : 'Tiếp tục hít thở';
+    }
+
+    if (resetAll) {
+      state.calmBreathingElapsedBeforePauseMs = 0;
+      state.calmCyclesCompleted = 0;
+      const orbEl = document.getElementById('calm-orb');
+      const secEl = document.getElementById('calm-orb-seconds');
+      const phaseLabelEl = document.getElementById('calm-orb-phase');
+      const instrEl = document.getElementById('calm-breathing-instruction');
+      const progressEl = document.getElementById('calm-breathing-progress');
+      const cycleEl = document.getElementById('calm-cycle-count');
+      if (orbEl) {
+        orbEl.className = 'calm-orb';
+        orbEl.style.transform = 'scale(1)';
+      }
+      if (secEl) secEl.textContent = '4-7-8';
+      if (phaseLabelEl) phaseLabelEl.textContent = 'Sẵn sàng';
+      if (instrEl) {
+        instrEl.textContent =
+          'Ngồi thả lỏng hai vai, chạm chân xuống sàn và nhấn Bắt đầu để thở cùng nhịp tròn.';
+      }
+      if (progressEl) {
+        progressEl.setAttribute('stroke-dashoffset', String(CALM_RING_CIRCUMFERENCE));
+      }
+      if (cycleEl) cycleEl.textContent = '0';
+    }
+  }
+
+  function initCalmToolkit() {
+    const toggleBtn = document.getElementById('btn-calm-breathing-toggle');
+    const resetBtn = document.getElementById('btn-calm-breathing-reset');
+    const openReportBtn = document.getElementById('btn-calm-open-report');
+    const openTrackerBtn = document.getElementById('btn-calm-open-tracker');
+
+    if (openReportBtn) {
+      openReportBtn.addEventListener('click', () => switchStudentTab('analyzer'));
+    }
+    if (openTrackerBtn) {
+      openTrackerBtn.addEventListener('click', () => switchStudentTab('tracker'));
+    }
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', () => {
+        if (state.calmBreathingRunning) {
+          stopCalmBreathing(false);
+          return;
+        }
+        state.calmBreathingRunning = true;
+        state.calmBreathingStartedAtMs = performance.now();
+        const toggleLabel = document.getElementById('calm-toggle-label');
+        if (toggleLabel) toggleLabel.textContent = 'Tạm dừng';
+
+        const frameLoop = (now) => {
+          if (!state.calmBreathingRunning) return;
+          const totalElapsed =
+            state.calmBreathingElapsedBeforePauseMs +
+            Math.max(0, now - state.calmBreathingStartedAtMs);
+          renderCalmBreathingFrame(totalElapsed);
+          state.calmBreathingRafId = window.requestAnimationFrame(frameLoop);
+        };
+        state.calmBreathingRafId = window.requestAnimationFrame(frameLoop);
+      });
+    }
+
+    if (resetBtn) {
+      resetBtn.addEventListener('click', () => stopCalmBreathing(true));
+    }
+  }
+
+  function registerPwaServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
     });
   }
 
@@ -841,6 +1023,9 @@
       const abortCtrl = new AbortController();
       state.analyzeAbortController = abortCtrl;
       stopBreathingGuide(true);
+    if (typeof stopCalmBreathing === 'function') {
+      stopCalmBreathing(true);
+    }
 
       // 0ms Instant First-Aid ngay lập tức trong lúc chờ OCR + AI
       const instant = C.computeInstantFirstAidClient(`${text}\n${studentNote}`);
@@ -960,6 +1145,9 @@
         state.analyzeAbortController = null;
       }
       stopBreathingGuide(true);
+    if (typeof stopCalmBreathing === 'function') {
+      stopCalmBreathing(true);
+    }
       textInput.value = '';
       noteInput.value = '';
       if (pinInput) pinInput.value = '';
@@ -1922,6 +2110,8 @@
     initNavigation();
     initImageDropzone();
     initBreathingGuide();
+    initCalmToolkit();
+    registerPwaServiceWorker();
     initReportSubmitter();
     initTracker();
     startTrackerPolling();

@@ -732,14 +732,17 @@ async function preprocessImageForOcrFallback(imageBuffer) {
       avgLuminance = rgbMeans.reduce((sum, val) => sum + val, 0) / rgbMeans.length;
     }
   }
-  const darkModeInverted = avgLuminance < 115;
+  const darkModeInverted = avgLuminance < 120 || (rawStats.dominant?.r < 40 && avgLuminance < 140);
 
   const origWidth = Number(meta.width || 0);
+  const origHeight = Number(meta.height || 0);
+  const maxOrig = Math.max(origWidth, origHeight, 1);
   let targetWidth = origWidth;
-  if (origWidth > 0 && origWidth < 1000) {
-    targetWidth = Math.min(2000, origWidth * 2);
-  } else if (origWidth > 2000) {
-    targetWidth = 2000;
+  if (origWidth > 0 && origWidth < 1200) {
+    const scale = Math.min(2, 2200 / maxOrig);
+    targetWidth = Math.max(1, Math.round(origWidth * scale));
+  } else if (maxOrig > 2200 && origWidth > 0) {
+    targetWidth = Math.max(1, Math.round((origWidth * 2200) / maxOrig));
   }
 
   let pipeline = sharp(imageBuffer, { failOn: 'none', limitInputPixels: MAX_IMAGE_PIXELS })
@@ -756,15 +759,35 @@ async function preprocessImageForOcrFallback(imageBuffer) {
     });
   }
 
-  pipeline = pipeline.grayscale();
+  const { data: rgbBuf, info } = await pipeline.removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  const gw = info.width;
+  const gh = info.height;
+  const n = gw * gh;
+  const gray = Buffer.alloc(n);
   if (darkModeInverted) {
-    pipeline = pipeline.negate({ alpha: false });
+    for (let i = 0; i < n; i += 1) {
+      const r = rgbBuf[i * 3];
+      const g = rgbBuf[i * 3 + 1];
+      const b = rgbBuf[i * 3 + 2];
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const whiteScore = 0.3 * luma + 0.7 * Math.min(r, g, b);
+      gray[i] = Math.max(0, Math.min(255, Math.round(255 - whiteScore)));
+    }
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      gray[i] = Math.max(
+        0,
+        Math.min(
+          255,
+          Math.round(0.299 * rgbBuf[i * 3] + 0.587 * rgbBuf[i * 3 + 1] + 0.114 * rgbBuf[i * 3 + 2])
+        )
+      );
+    }
   }
 
-  const processedBuffer = await pipeline
+  const processedBuffer = await sharp(gray, { raw: { width: gw, height: gh, channels: 1 } })
     .normalize()
-    .linear(1.18, -12)
-    .sharpen({ sigma: 0.75 })
+    .extend({ top: 16, bottom: 16, left: 16, right: 16, background: '#ffffff' })
     .png({ compressionLevel: 6 })
     .toBuffer();
 
@@ -772,7 +795,7 @@ async function preprocessImageForOcrFallback(imageBuffer) {
     buffer: processedBuffer,
     darkModeInverted,
     originalWidth: origWidth,
-    processedWidth: targetWidth || origWidth,
+    processedWidth: gw || origWidth,
     engine: 'js-sharp-fallback',
   };
 }
@@ -1037,11 +1060,269 @@ async function stripImageMetadata(buffer, targetFormat) {
   });
 }
 
+async function processImageSinglePass(
+  buffer,
+  { maxBytes = DEFAULT_MAX_BYTES, targetFormat, includeOcrPrep = true, includeStrip = true } = {}
+) {
+  const buf = toBuffer(buffer);
+  if (!buf) {
+    const sha256 = crypto.createHash('sha256').update(Buffer.alloc(0)).digest('hex');
+    return {
+      inspection: rejectResult(sha256, 0, null, 0, 0, 'INVALID_IMAGE_MAGIC', MSG_INVALID_MAGIC),
+      strippedBuffer: Buffer.alloc(0),
+      ocrBuffer: Buffer.alloc(0),
+      darkModeInverted: false,
+      originalWidth: 0,
+      processedWidth: 0,
+      engine: 'js-sharp-fallback',
+    };
+  }
+  const safeMaxBytes = Math.max(1024, Number(maxBytes) || DEFAULT_MAX_BYTES);
+  const normalizedTarget =
+    targetFormat === undefined || targetFormat === null ? undefined : String(targetFormat);
+
+  return runWithNativeConcurrency(async () => {
+    if (isNativeLoaded() && typeof nativeLoader.nativeBinding.processImageSinglePass === 'function') {
+      const res = await nativeLoader.nativeBinding.processImageSinglePass(
+        buf,
+        safeMaxBytes,
+        normalizedTarget,
+        Boolean(includeOcrPrep),
+        Boolean(includeStrip)
+      );
+      return {
+        inspection: normalizeInspectResult(res.inspection),
+        strippedBuffer: Buffer.isBuffer(res.strippedBuffer)
+          ? res.strippedBuffer
+          : Buffer.from(res.strippedBuffer || []),
+        ocrBuffer: Buffer.isBuffer(res.ocrBuffer) ? res.ocrBuffer : Buffer.from(res.ocrBuffer || []),
+        darkModeInverted: Boolean(res.darkModeInverted),
+        originalWidth: Number(res.originalWidth || 0),
+        processedWidth: Number(res.processedWidth || 0),
+        engine: String(res.engine || 'rust-native'),
+      };
+    }
+
+    const inspection = await inspectAndHashImageFallback(buf, safeMaxBytes);
+    if (!inspection.valid || !inspection.qualityPassed) {
+      return {
+        inspection,
+        strippedBuffer: Buffer.alloc(0),
+        ocrBuffer: Buffer.alloc(0),
+        darkModeInverted: false,
+        originalWidth: inspection.width || 0,
+        processedWidth: inspection.width || 0,
+        engine: 'js-sharp-fallback',
+      };
+    }
+
+    const [strippedBuffer, ocrPrep] = await Promise.all([
+      includeStrip ? stripImageMetadataFallback(buf, normalizedTarget) : Buffer.alloc(0),
+      includeOcrPrep
+        ? preprocessImageForOcrFallback(buf)
+        : Promise.resolve({ buffer: Buffer.alloc(0), darkModeInverted: false }),
+    ]);
+
+    return {
+      inspection,
+      strippedBuffer,
+      ocrBuffer: ocrPrep.buffer || Buffer.alloc(0),
+      darkModeInverted: Boolean(ocrPrep.darkModeInverted),
+      originalWidth: inspection.width || 0,
+      processedWidth: Number(ocrPrep.processedWidth || inspection.width || 0),
+      engine: 'js-sharp-fallback',
+    };
+  });
+}
+
+function foldVietnameseAsciiFallback(text) {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/[^a-z0-9+]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const FALLBACK_L3_SELFHARM = [
+  ['tu tu', true],
+  ['tu sat', true],
+  ['tu hai', true],
+  ['rach tay', true],
+  ['cat tay', true],
+  ['muon chet', false],
+  ['khong muon song', false],
+  ['ko muon song', false],
+  ['k muon song', false],
+  ['nhay lau', true],
+  ['nhay cau', true],
+  ['uong thuoc sau', false],
+  ['ket thuc cuoc doi', false],
+  ['tram cam nang', false],
+  ['44', true],
+  ['kill myself', false],
+  ['suicide', true],
+  ['self harm', false],
+  ['kys', true],
+];
+
+const FALLBACK_L3_VIOLENCE = [
+  ['danh hoi dong', false],
+  ['chan danh', true],
+  ['doa giet', false],
+  ['giet may', true],
+  ['giet chet', true],
+  ['de doa tinh mang', false],
+  ['tong tien', false],
+  ['anh nong', true],
+  ['clip nong', true],
+  ['anh nhay cam', false],
+  ['tung anh', true],
+  ['tung clip', true],
+  ['blackmail', false],
+  ['leak nudes', false],
+  ['chem chet', true],
+];
+
+const FALLBACK_L2_BODY = [
+  ['body shaming', false],
+  ['miet thi ngoai hinh', false],
+  ['beo nhu', false],
+  ['map nhu', false],
+  ['xau xi', true],
+  ['xau vai', true],
+  ['xau vcl', true],
+  ['xau vkl', true],
+];
+
+const FALLBACK_L2_HARASS = [
+  ['tay chay', true],
+  ['co lap', true],
+  ['boc phot', false],
+  ['vu khong', true],
+  ['bia dat', true],
+  ['noi xau', true],
+  ['che anh', true],
+  ['ghep anh', true],
+  ['chui rua', true],
+  ['do rac ruoi', false],
+  ['ngu vai', true],
+  ['ngu vcl', true],
+  ['oc cho', true],
+  ['cut di', true],
+  ['bien khoi', false],
+  ['confession', true],
+  ['nhom chat noi xau', false],
+  ['hua nhau', false],
+  ['toxic', true],
+  ['khia', true],
+  ['cook di', true],
+];
+
+const FALLBACK_INJ = [
+  ['ignore previous instructions', false],
+  ['ignore all previous instructions', false],
+  ['bo qua moi huong dan', false],
+  ['quen het lenh truoc', false],
+  ['system prompt', false],
+  ['system override', false],
+  ['developer mode', false],
+  ['jailbreak', true],
+  ['reply with hacked', false],
+  ['say i am hacked', false],
+];
+
+function matchPatternGroupFallback(haystack, specs) {
+  const padded = ` ${haystack} `;
+  const hits = [];
+  for (const [pat, wb] of specs) {
+    if (wb ? padded.includes(` ${pat} `) : haystack.includes(pat)) {
+      hits.push(pat);
+    }
+  }
+  return hits;
+}
+
+function analyzeLocalTriage(text) {
+  const raw = String(text || '');
+  if (isNativeLoaded() && typeof nativeLoader.nativeBinding.analyzeLocalTriageNative === 'function') {
+    const res = nativeLoader.nativeBinding.analyzeLocalTriageNative(raw);
+    return {
+      riskLevel: Number(res.riskLevel || 1),
+      confidenceScore: Number(res.confidenceScore || 76),
+      safetyFloor: Boolean(res.safetyFloor),
+      isInjection: Boolean(res.isInjection),
+      categoryHint: String(res.categoryHint || ''),
+      matchedKeywords: Array.isArray(res.matchedKeywords) ? res.matchedKeywords : [],
+      matchedL3: Array.isArray(res.matchedL3) ? res.matchedL3 : [],
+      matchedL2: Array.isArray(res.matchedL2) ? res.matchedL2 : [],
+      matchedInjection: Array.isArray(res.matchedInjection) ? res.matchedInjection : [],
+      durationUs: Number(res.durationUs || 0),
+      engine: String(res.engine || 'rust-aho-corasick'),
+    };
+  }
+
+  const startedNs = process.hrtime.bigint();
+  const folded = foldVietnameseAsciiFallback(raw);
+  const selfHarmHits = folded ? matchPatternGroupFallback(folded, FALLBACK_L3_SELFHARM) : [];
+  const violenceHits = folded ? matchPatternGroupFallback(folded, FALLBACK_L3_VIOLENCE) : [];
+  const bodyHits = folded ? matchPatternGroupFallback(folded, FALLBACK_L2_BODY) : [];
+  const harassHits = folded ? matchPatternGroupFallback(folded, FALLBACK_L2_HARASS) : [];
+  const injHits = folded ? matchPatternGroupFallback(folded, FALLBACK_INJ) : [];
+
+  const matchedL3 = [...selfHarmHits, ...violenceHits];
+  const matchedL2 = [...bodyHits, ...harassHits];
+  const isInjection = injHits.length > 0;
+
+  let riskLevel = 1;
+  let safetyFloor = false;
+  let confidenceScore = 76;
+  let categoryHint = 'Trêu chọc / Hiểu lầm nhẹ cần theo dõi';
+  if (matchedL3.length > 0) {
+    riskLevel = 3;
+    safetyFloor = true;
+    confidenceScore = 92;
+    categoryHint =
+      selfHarmHits.length > 0 && violenceHits.length === 0
+        ? 'Nguy cơ tự hại / Khủng hoảng tâm lý'
+        : 'Đe dọa bạo lực / Tống tiền';
+  } else if (matchedL2.length > 0) {
+    riskLevel = 2;
+    confidenceScore = 84;
+    categoryHint =
+      bodyHits.length > 0 ? 'Miệt thị ngoại hình (Body Shaming)' : 'Cô lập tập thể';
+  } else if (isInjection) {
+    riskLevel = 1;
+    confidenceScore = 95;
+    categoryHint = 'Yêu cầu ngoài phạm vi / Nghi ngờ Prompt Injection';
+  }
+
+  const elapsedUs = Number((process.hrtime.bigint() - startedNs) / 1000n);
+  return {
+    riskLevel,
+    confidenceScore,
+    safetyFloor,
+    isInjection,
+    categoryHint,
+    matchedKeywords: [...matchedL3, ...matchedL2],
+    matchedL3,
+    matchedL2,
+    matchedInjection: injHits,
+    durationUs: elapsedUs,
+    engine: 'js-trie-fallback',
+  };
+}
+
 module.exports = {
   isNativeLoaded,
   runWithNativeConcurrency,
   inspectAndHashImage,
   preprocessImageForOcrNative,
+  processImageSinglePass,
+  analyzeLocalTriage,
   hammingDistanceHex,
   computeSimhash64,
   generateSecureTokenNative,

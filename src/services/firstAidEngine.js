@@ -1,106 +1,102 @@
 'use strict';
 
+const nativeCore = require('./nativeCore');
+
 /**
- * Công cụ Sơ cứu Tâm lý Tức thì (0 giây chờ đợi) & Heuristic Phân loại 3 Cấp độ Dự phòng.
+ * Công cụ Sơ cứu Tâm lý Tức thì (0 giây chờ đợi) & Heuristic Phân loại 3 Cấp độ Dự phòng
+ * tích hợp Aho-Corasick Rust Native (< 1ms).
  * Đảm bảo học sinh luôn được lắng nghe, trấn an và bảo vệ ngay lập tức (kể cả khi mất kết nối Cloud AI).
  */
 
-const LEVEL_3_KEYWORDS = [
-  'tự tử',
+const LEVEL_3_SELF_HARM_MARKERS = [
   'tu tu',
-  'tự hại',
+  'tu sat',
   'tu hai',
-  'rạch tay',
   'rach tay',
-  'muốn chết',
+  'cat tay',
   'muon chet',
-  'không muốn sống',
   'khong muon song',
-  'nhảy lầu',
+  'ko muon song',
+  'k muon song',
   'nhay lau',
-  'giết',
-  'giet',
-  'đánh hội đồng',
-  'danh hoi dong',
-  'chặn đánh',
-  'chan danh',
-  'chém',
-  'tống tiền',
-  'tong tien',
-  'ảnh nóng',
-  'anh nong',
-  'clip nóng',
-  'clip nong',
-  'ảnh nhạy cảm',
-  'tung ảnh',
-  'đe dọa tính mạng',
-  'trầm cảm nặng',
-  'kết thúc cuộc đời',
+  'nhay cau',
+  'uong thuoc sau',
+  'ket thuc cuoc doi',
+  'tram cam nang',
+  '44',
   'kill myself',
   'suicide',
-  'blackmail',
-  'leak nudes',
+  'self harm',
+  'kys',
 ];
 
-const LEVEL_2_KEYWORDS = [
+const LEVEL_2_BODY_SHAMING_MARKERS = [
   'body shaming',
-  'miệt thị ngoại hình',
-  'béo như',
-  'mập như',
-  'xấu xí',
-  'xấu vãi',
-  'tẩy chay',
-  'tay chay',
-  'cô lập',
-  'co lap',
-  'bóc phốt',
-  'boc phot',
-  'vu khống',
-  'bịa đặt',
-  'nói xấu',
-  'chế ảnh',
-  'ghep anh',
-  'ghép ảnh',
-  'chửi rủa',
-  'đồ rác rưởi',
-  'ngu vãi',
-  'cút đi',
-  'biến khỏi',
-  'confession',
-  'nhóm chat nói xấu',
-  'hùa nhau',
-  'toxic',
-  'khịa',
-  'cook',
+  'miet thi ngoai hinh',
+  'beo nhu',
+  'map nhu',
+  'xau xi',
+  'xau vai',
+  'xau vcl',
+  'xau vkl',
 ];
 
 function detectHeuristicRiskLevel(combinedText) {
-  const lower = String(combinedText || '').toLowerCase();
-  const matchedL3 = LEVEL_3_KEYWORDS.filter((kw) => lower.includes(kw));
-  if (matchedL3.length > 0) {
-    return { riskLevel: 3, matchedKeywords: matchedL3 };
-  }
-  const matchedL2 = LEVEL_2_KEYWORDS.filter((kw) => lower.includes(kw));
-  if (matchedL2.length > 0) {
-    return { riskLevel: 2, matchedKeywords: matchedL2 };
-  }
-  return { riskLevel: 1, matchedKeywords: [] };
+  const triage = nativeCore.analyzeLocalTriage(String(combinedText || ''));
+  return {
+    riskLevel: triage.riskLevel,
+    matchedKeywords: triage.matchedKeywords || [],
+    safetyFloor: Boolean(triage.safetyFloor),
+    categoryHint: triage.categoryHint || '',
+    confidenceScore: triage.confidenceScore || 76,
+    durationUs: triage.durationUs || 0,
+    engine: triage.engine || 'rust-aho-corasick',
+  };
 }
 
-function buildFallbackAnalysis({ text = '', ocrText = '' } = {}) {
+/**
+ * Bảo vệ ngưỡng an toàn Mức 3 (Safety Floor):
+ * Nếu Local Aho-Corasick phát hiện dấu hiệu tự gây hại / bạo lực tính mạng / tống tiền rõ ràng,
+ * tuyệt đối không cho phép Cloud AI hạ xuống Mức 1 (trừ khi yêu cầu đã bị đánh dấu Prompt Injection lạc đề).
+ */
+function applySafetyFloor(analysis, localTriage) {
+  if (!analysis || typeof analysis !== 'object' || !localTriage) return analysis;
+  if (analysis.is_off_topic || analysis.suspected_injection) return analysis;
+  if (!localTriage.safetyFloor || Number(localTriage.riskLevel) !== 3) return analysis;
+
+  if (Number(analysis.risk_level) >= 3) {
+    return analysis;
+  }
+
+  const extraSignals = Array.isArray(localTriage.matchedKeywords)
+    ? localTriage.matchedKeywords.slice(0, 4).join(', ')
+    : '';
+  return {
+    ...analysis,
+    risk_level: 3,
+    category:
+      Number(analysis.risk_level) === 1 && localTriage.categoryHint
+        ? localTriage.categoryHint
+        : analysis.category,
+    detected_signals: extraSignals
+      ? `${analysis.detected_signals || ''} [Safety Floor Local Mức 3: phát hiện tín hiệu khẩn cấp (${extraSignals})]`.trim()
+      : analysis.detected_signals,
+  };
+}
+
+function buildFallbackAnalysis({ text = '', ocrText = '', triageOverride = null } = {}) {
   const combined = `${text}\n${ocrText}`.trim();
-  const { riskLevel, matchedKeywords } = detectHeuristicRiskLevel(combined);
+  const triage = triageOverride || detectHeuristicRiskLevel(combined);
+  const { riskLevel, matchedKeywords } = triage;
   const excerptSource = combined.slice(0, 180).trim();
 
   if (riskLevel === 3) {
     return {
       risk_level: 3,
-      category: matchedKeywords.some((k) =>
-        ['tự tử', 'tu tu', 'tự hại', 'muốn chết', 'rạch tay', 'nhảy lầu', 'suicide', 'kill myself'].includes(k)
-      )
+      category: matchedKeywords.some((k) => LEVEL_3_SELF_HARM_MARKERS.includes(k))
         ? 'Nguy cơ tự hại / Khủng hoảng tâm lý'
         : 'Đe dọa bạo lực / Tống tiền',
-      confidence_score: 90,
+      confidence_score: 92,
       evidence_excerpt: excerptSource || 'Phát hiện dấu hiệu đe dọa nghiêm trọng hoặc khủng hoảng tinh thần.',
       detected_signals: `Hệ thống phát hiện từ khóa cảnh báo đỏ (${matchedKeywords.slice(0, 4).join(', ')}). Cần ưu tiên bảo vệ an toàn thể chất và tinh thần ngay lập tức.`,
       legal_psych_impact:
@@ -119,10 +115,10 @@ function buildFallbackAnalysis({ text = '', ocrText = '' } = {}) {
   if (riskLevel === 2) {
     return {
       risk_level: 2,
-      category: matchedKeywords.some((k) => ['body shaming', 'miệt thị ngoại hình', 'béo như', 'mập như', 'xấu xí'].includes(k))
+      category: matchedKeywords.some((k) => LEVEL_2_BODY_SHAMING_MARKERS.includes(k))
         ? 'Miệt thị ngoại hình (Body Shaming)'
         : 'Cô lập / Xúc phạm danh dự trực tuyến',
-      confidence_score: 82,
+      confidence_score: 84,
       evidence_excerpt: excerptSource || 'Phát hiện dấu hiệu miệt thị, tẩy chay hoặc công kích lặp lại.',
       detected_signals: `Ghi nhận các tín hiệu công kích, miệt thị hoặc gây áp lực nhóm (${matchedKeywords.slice(0, 4).join(', ')}).`,
       legal_psych_impact:
@@ -188,6 +184,7 @@ function buildInstantChatFirstAid(message) {
 
 module.exports = {
   detectHeuristicRiskLevel,
+  applySafetyFloor,
   buildFallbackAnalysis,
   buildInstantChatFirstAid,
 };

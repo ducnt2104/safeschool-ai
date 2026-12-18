@@ -1,5 +1,8 @@
 use std::cmp::Ordering;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
@@ -16,6 +19,8 @@ const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STRIP_BYTES: usize = 12 * 1024 * 1024;
 const MAX_IMAGE_DIM: u32 = 4096;
 const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+const MAX_OCR_DIM: u32 = 2200;
+const OCR_PADDING_PX: u32 = 16;
 const QUALITY_DOWNSCALE_MAX_W: u32 = 640;
 const CROCKFORD_SAFE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 
@@ -113,6 +118,35 @@ pub struct PreprocessOcrResult {
     pub dark_mode_inverted: bool,
     pub original_width: u32,
     pub processed_width: u32,
+    pub engine: String,
+}
+
+#[napi(object)]
+pub struct SinglePassImageResult {
+    pub inspection: InspectImageResult,
+    pub stripped_buffer: Buffer,
+    pub ocr_buffer: Buffer,
+    pub dark_mode_inverted: bool,
+    pub original_width: u32,
+    pub processed_width: u32,
+    pub engine: String,
+}
+
+#[napi(object)]
+pub struct LocalTriageResult {
+    pub risk_level: u32,
+    pub confidence_score: u32,
+    pub safety_floor: bool,
+    pub is_injection: bool,
+    pub category_hint: String,
+    pub matched_keywords: Vec<String>,
+    #[napi(js_name = "matchedL3")]
+    pub matched_l3: Vec<String>,
+    #[napi(js_name = "matchedL2")]
+    pub matched_l2: Vec<String>,
+    #[napi(js_name = "matchedInjection")]
+    pub matched_injection: Vec<String>,
+    pub duration_us: u32,
     pub engine: String,
 }
 
@@ -1154,40 +1188,45 @@ fn run_inspect_and_hash(bytes: &[u8], max_bytes: usize) -> InspectImageResult {
     }
 }
 
-fn run_preprocess_ocr(bytes: &[u8]) -> Result<PreprocessOcrResult> {
-    let (_fmt, decoded) = validate_and_decode_image(bytes, DEFAULT_MAX_BYTES)
-        .map_err(|fail| Error::from_reason(fail.message))?;
-
+fn run_preprocess_ocr_from_decoded(decoded: &DynamicImage) -> Result<(Vec<u8>, bool, u32, u32)> {
     // Flatten onto #ffffff first so transparent PNGs with black text compute bright avgLuminance
-    // and do NOT falsely trigger darkModeInverted.
-    let white_flat = composite_onto_bg(&decoded, [255, 255, 255]);
+    // and do NOT falsely trigger dark_mode_inverted.
+    let white_flat = composite_onto_bg(decoded, [255, 255, 255]);
     let white_luma = rgb_to_luma_vec(&white_flat);
-    let avg_luminance = if white_luma.is_empty() {
-        255.0
-    } else {
-        white_luma.iter().map(|&v| v as u64).sum::<u64>() as f64 / white_luma.len() as f64
-    };
-    let dark_mode_inverted = avg_luminance < 115.0;
+    let n_luma = white_luma.len().max(1);
+    let mut sum_luma: u64 = 0;
+    let mut dark_pixels: usize = 0;
+    for &px in &white_luma {
+        sum_luma += px as u64;
+        if px < 110 {
+            dark_pixels += 1;
+        }
+    }
+    let avg_luminance = sum_luma as f64 / n_luma as f64;
+    let dark_ratio = dark_pixels as f64 / n_luma as f64;
+    let dark_mode_inverted = avg_luminance < 120.0 || (dark_ratio > 0.58 && avg_luminance < 145.0);
 
     let original_width = decoded.width();
     let original_height = decoded.height();
-    let target_width = if original_width > 0 && original_width < 1000 {
-        (original_width * 2).min(2000)
-    } else if original_width > 2000 {
-        2000
+    let max_orig = original_width.max(original_height).max(1);
+    let (target_width, target_height) = if original_width > 0 && original_width < 1200 {
+        let scale = 2.0f64.min((MAX_OCR_DIM as f64) / (max_orig as f64));
+        (
+            ((original_width as f64) * scale).round().max(1.0) as u32,
+            ((original_height as f64) * scale).round().max(1.0) as u32,
+        )
+    } else if max_orig > MAX_OCR_DIM {
+        let scale = (MAX_OCR_DIM as f64) / (max_orig as f64);
+        (
+            ((original_width as f64) * scale).round().max(1.0) as u32,
+            ((original_height as f64) * scale).round().max(1.0) as u32,
+        )
     } else {
-        original_width
-    };
-    let target_height = if target_width != original_width && original_width > 0 {
-        ((original_height as f64) * (target_width as f64) / (original_width as f64))
-            .round()
-            .max(1.0) as u32
-    } else {
-        original_height
+        (original_width, original_height)
     };
 
     let flattened = if dark_mode_inverted {
-        composite_onto_bg(&decoded, [15, 23, 42])
+        composite_onto_bg(decoded, [15, 23, 42])
     } else {
         white_flat
     };
@@ -1200,37 +1239,63 @@ fn run_preprocess_ocr(bytes: &[u8]) -> Result<PreprocessOcrResult> {
 
     let gw = resized.width() as usize;
     let gh = resized.height() as usize;
-    let mut gray = rgb_to_luma_vec(&resized);
+    let mut gray = Vec::with_capacity(gw * gh);
 
     if dark_mode_inverted {
-        for px in &mut gray {
-            *px = 255 - *px;
+        // Chroma-aware bright-ink extraction:
+        // On dark mode + saturated chat bubbles (Messenger #0084ff blue, #be185d pink, #7c3aed purple),
+        // bubble bg always has a small min(R,G,B) whereas white text has min(R,G,B) ~ 255.
+        // Inverting (0.30 * luma + 0.70 * min(R,G,B)) lifts EVERY dark/colored bubble background up to ~200..240 white
+        // while keeping white text crisp ~0 black — preventing Otsu from turning colored bubbles into solid black bricks!
+        for p in resized.pixels() {
+            let r = p[0] as f64;
+            let g = p[1] as f64;
+            let b = p[2] as f64;
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            let min_c = r.min(g).min(b);
+            let white_score = 0.30 * luma + 0.70 * min_c;
+            gray.push((255.0 - white_score).round().clamp(0.0, 255.0) as u8);
         }
+    } else {
+        gray = rgb_to_luma_vec(&resized);
     }
 
-    // Normalize contrast (percentile/min-max stretch) + linear(1.18, -12)
-    let mut min_v = 255u8;
-    let mut max_v = 0u8;
+    // Gentle P01..P99 contrast stretch so faint gray text snaps cleanly without erasing thin Vietnamese diacritics
+    let mut hist = [0u32; 256];
     for &px in &gray {
-        if px < min_v {
-            min_v = px;
-        }
-        if px > max_v {
-            max_v = px;
+        hist[px as usize] += 1;
+    }
+    let total_px = gray.len().max(1);
+    let low_cut = ((total_px as f64) * 0.01).ceil() as u32;
+    let high_cut = ((total_px as f64) * 0.01).ceil() as u32;
+    let mut min_v = 0u8;
+    let mut cum = 0u32;
+    for (v, &c) in hist.iter().enumerate() {
+        cum += c;
+        if cum >= low_cut {
+            min_v = v as u8;
+            break;
         }
     }
-    let span = (max_v as f64) - (min_v as f64);
-    for px in &mut gray {
-        let norm = if span > 1.0 {
-            ((*px as f64 - min_v as f64) * 255.0) / span
-        } else {
-            *px as f64
-        };
-        let boosted = (norm * 1.18 - 12.0).round().clamp(0.0, 255.0);
-        *px = boosted as u8;
+    let mut max_v = 255u8;
+    cum = 0;
+    for (v, &c) in hist.iter().enumerate().rev() {
+        cum += c;
+        if cum >= high_cut {
+            max_v = v as u8;
+            break;
+        }
     }
 
-    // Light 3x3 unsharp pass for sharper Vietnamese diacritics
+    let span = (max_v as f64) - (min_v as f64);
+    if span > 10.0 {
+        for px in &mut gray {
+            let norm = (((*px as f64) - (min_v as f64)) * 255.0) / span;
+            *px = norm.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    // Mild 3x3 unsharp pass only when image is reasonably crisp (preserves thin huỷ/hỏi/ngã/nặng diacritics)
     if gw >= 3 && gh >= 3 {
         let src = gray.clone();
         for y in 1..(gh - 1) {
@@ -1243,7 +1308,7 @@ fn run_preprocess_ocr(bytes: &[u8]) -> Result<PreprocessOcrResult> {
                     + src[idx - 1] as f64
                     + src[idx + 1] as f64)
                     * 0.25;
-                let sharp = (center + 0.35 * (center - neighbor_avg))
+                let sharp = (center + 0.25 * (center - neighbor_avg))
                     .round()
                     .clamp(0.0, 255.0);
                 gray[idx] = sharp as u8;
@@ -1251,26 +1316,393 @@ fn run_preprocess_ocr(bytes: &[u8]) -> Result<PreprocessOcrResult> {
         }
     }
 
-    let luma_img: image::GrayImage = image::ImageBuffer::from_raw(gw as u32, gh as u32, gray)
-        .ok_or_else(|| Error::from_reason("Không thể tạo buffer ảnh xám cho OCR."))?;
+    // Add 16px pure-white border padding on all 4 sides so Tesseract never truncates edge text lines
+    let pad = OCR_PADDING_PX as usize;
+    let pw = gw + pad * 2;
+    let ph = gh + pad * 2;
+    let mut padded = vec![255u8; pw * ph];
+    for y in 0..gh {
+        let src_start = y * gw;
+        let dst_start = (y + pad) * pw + pad;
+        padded[dst_start..(dst_start + gw)].copy_from_slice(&gray[src_start..(src_start + gw)]);
+    }
 
-    let mut png_out = Vec::with_capacity((gw * gh / 2).max(1024));
+    let mut png_out = Vec::with_capacity((pw * ph / 2).max(1024));
     let encoder = PngEncoder::new_with_quality(&mut png_out, CompressionType::Fast, PngFilterType::Sub);
     encoder
-        .write_image(
-            luma_img.as_raw(),
-            gw as u32,
-            gh as u32,
-            image::ExtendedColorType::L8,
-        )
+        .write_image(&padded, pw as u32, ph as u32, ExtendedColorType::L8)
         .map_err(|e| Error::from_reason(format!("Lỗi mã hóa PNG cho OCR: {}", e)))?;
+
+    Ok((
+        png_out,
+        dark_mode_inverted,
+        original_width,
+        target_width.max(original_width.min(1)),
+    ))
+}
+
+fn run_preprocess_ocr(bytes: &[u8]) -> Result<PreprocessOcrResult> {
+    let (_fmt, decoded) = validate_and_decode_image(bytes, DEFAULT_MAX_BYTES)
+        .map_err(|fail| Error::from_reason(fail.message))?;
+
+    let (png_out, dark_mode_inverted, original_width, processed_width) =
+        run_preprocess_ocr_from_decoded(&decoded)?;
 
     Ok(PreprocessOcrResult {
         buffer: Buffer::from(png_out),
         dark_mode_inverted,
         original_width,
-        processed_width: if target_width > 0 { target_width } else { original_width },
+        processed_width,
         engine: "rust-native".to_string(),
+    })
+}
+
+fn encode_clean_stripped(decoded: &DynamicImage, out_fmt: DetectedFormat) -> Result<Vec<u8>> {
+    let approx = ((decoded.width() * decoded.height()) as usize / 2)
+        .min(512 * 1024)
+        .max(4096);
+    let mut out: Vec<u8> = Vec::with_capacity(approx);
+    match out_fmt {
+        DetectedFormat::Png => {
+            let encoder =
+                PngEncoder::new_with_quality(&mut out, CompressionType::Default, PngFilterType::Sub);
+            if decoded.color().has_alpha() {
+                let rgba = decoded.to_rgba8();
+                encoder
+                    .write_image(
+                        rgba.as_raw(),
+                        rgba.width(),
+                        rgba.height(),
+                        ExtendedColorType::Rgba8,
+                    )
+                    .map_err(|e| Error::from_reason(format!("Lỗi nén PNG sạch: {}", e)))?;
+            } else {
+                let rgb = decoded.to_rgb8();
+                encoder
+                    .write_image(
+                        rgb.as_raw(),
+                        rgb.width(),
+                        rgb.height(),
+                        ExtendedColorType::Rgb8,
+                    )
+                    .map_err(|e| Error::from_reason(format!("Lỗi nén PNG sạch: {}", e)))?;
+            }
+        }
+        DetectedFormat::Jpeg => {
+            let rgb = composite_onto_bg(decoded, [255, 255, 255]);
+            let mut encoder = JpegEncoder::new_with_quality(&mut out, 88);
+            encoder
+                .encode(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
+                .map_err(|e| Error::from_reason(format!("Lỗi nén JPEG sạch: {}", e)))?;
+        }
+        DetectedFormat::WebP => {
+            let encoder = WebPEncoder::new_lossless(&mut out);
+            if decoded.color().has_alpha() {
+                let rgba = decoded.to_rgba8();
+                encoder
+                    .write_image(
+                        rgba.as_raw(),
+                        rgba.width(),
+                        rgba.height(),
+                        ExtendedColorType::Rgba8,
+                    )
+                    .map_err(|e| Error::from_reason(format!("Lỗi nén WebP sạch: {}", e)))?;
+            } else {
+                let rgb = decoded.to_rgb8();
+                encoder
+                    .write_image(
+                        rgb.as_raw(),
+                        rgb.width(),
+                        rgb.height(),
+                        ExtendedColorType::Rgb8,
+                    )
+                    .map_err(|e| Error::from_reason(format!("Lỗi nén WebP sạch: {}", e)))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn inspect_from_decoded(
+    bytes: &[u8],
+    fmt: DetectedFormat,
+    decoded: &DynamicImage,
+    sha256: String,
+    byte_length: u32,
+) -> InspectImageResult {
+    let fmt_str = Some(fmt.as_str().to_string());
+    let width = decoded.width();
+    let height = decoded.height();
+    let rgb = composite_onto_bg(decoded, [255, 255, 255]);
+
+    let dhash = Some(compute_dhash64(&rgb));
+    let phash = Some(compute_phash64(&rgb));
+
+    let mut forensics_reasons = Vec::new();
+    let metadata_hit = scan_container_metadata(bytes, fmt, &mut forensics_reasons);
+
+    if width < 24 || height < 24 {
+        let auth_score = if metadata_hit { 45 } else { 95 };
+        return InspectImageResult {
+            valid: true,
+            reject_code: None,
+            reject_message: None,
+            format: fmt_str,
+            width,
+            height,
+            byte_length,
+            laplacian_variance: 0.0,
+            edge_strength_p95: 0.0,
+            mean_luminance: 0.0,
+            std_luminance: 0.0,
+            dynamic_range: 0.0,
+            entropy: 0.0,
+            quality_passed: false,
+            quality_code: Some("IMAGE_TOO_SMALL".to_string()),
+            quality_message: Some(MSG_TOO_SMALL.to_string()),
+            authenticity_score: auth_score,
+            suspected_ai_or_edited: auth_score < 65 || metadata_hit,
+            forensics_reasons,
+            ela_score: 0.0,
+            noise_inconsistency: 0.0,
+            sha256,
+            dhash,
+            phash,
+            engine: "rust-native".to_string(),
+        };
+    }
+
+    let owned_scaled;
+    let q_rgb: &RgbImage = if width > QUALITY_DOWNSCALE_MAX_W {
+        let scaled_h = ((height as f64) * (QUALITY_DOWNSCALE_MAX_W as f64) / (width as f64))
+            .round()
+            .max(1.0) as u32;
+        owned_scaled =
+            image::imageops::resize(&rgb, QUALITY_DOWNSCALE_MAX_W, scaled_h, FilterType::Triangle);
+        &owned_scaled
+    } else {
+        &rgb
+    };
+    let qw = q_rgb.width() as usize;
+    let qh = q_rgb.height() as usize;
+    let q_luma = rgb_to_luma_vec(q_rgb);
+    let qm = compute_quality_metrics(&q_luma, qw, qh);
+
+    let (quality_passed, quality_code, quality_message) = if (qm.mean_luminance < 12.0
+        && qm.std_luminance < 15.0)
+        || (qm.mean_luminance > 246.0 && qm.std_luminance < 15.0)
+        || qm.dynamic_range < 16.0
+        || (qm.std_luminance < 4.5 && qm.laplacian_variance < 12.0)
+    {
+        (
+            false,
+            Some("IMAGE_BLANK_OR_DARK".to_string()),
+            Some(MSG_BLANK_OR_DARK.to_string()),
+        )
+    } else if qm.laplacian_variance < 14.0
+        || (qm.laplacian_variance < 28.0 && qm.edge_strength_p95 < 20.0)
+    {
+        (
+            false,
+            Some("IMAGE_TOO_BLURRY".to_string()),
+            Some(MSG_TOO_BLURRY.to_string()),
+        )
+    } else if (qm.entropy > 7.75 && qm.laplacian_variance > 7500.0 && qm.std_luminance > 65.0)
+        || (qm.entropy > 7.5 && qm.laplacian_variance > 25000.0 && qm.std_luminance > 45.0)
+    {
+        (
+            false,
+            Some("IMAGE_NOISE_GARBAGE".to_string()),
+            Some(MSG_NOISE_GARBAGE.to_string()),
+        )
+    } else {
+        (true, None, None)
+    };
+
+    let ela_score = compute_ela_score(&rgb);
+    let noise_inconsistency = compute_noise_inconsistency(&q_luma, qw, qh);
+
+    let mut score: i32 = 100;
+    if metadata_hit {
+        score -= 48;
+    }
+    if is_ai_generation_dimensions(width, height) {
+        score -= 15;
+        forensics_reasons.push(format!(
+            "Kích thước {}×{} trùng khớp chuẩn ảnh sinh AI",
+            width, height
+        ));
+    }
+    if ela_score > 70.0 {
+        score -= 22;
+        forensics_reasons.push(format!(
+            "Phát hiện chênh lệch nén ELA cục bộ cao ({:.1})",
+            ela_score
+        ));
+    } else if ela_score > 50.0 {
+        score -= 12;
+        forensics_reasons.push(format!(
+            "Có dấu hiệu bất thường mức lỗi nén ELA ({:.1})",
+            ela_score
+        ));
+    }
+    if noise_inconsistency > 72.0 {
+        score -= 12;
+        forensics_reasons.push(format!(
+            "Nhiễu tần số cao phân bố không đồng nhất giữa các vùng ({:.1})",
+            noise_inconsistency
+        ));
+    }
+
+    if metadata_hit && score >= 65 {
+        score = 52;
+    }
+    let authenticity_score = score.clamp(0, 100) as u32;
+    let suspected_ai_or_edited = authenticity_score < 65 || metadata_hit;
+
+    InspectImageResult {
+        valid: true,
+        reject_code: None,
+        reject_message: None,
+        format: fmt_str,
+        width,
+        height,
+        byte_length,
+        laplacian_variance: (qm.laplacian_variance * 100.0).round() / 100.0,
+        edge_strength_p95: (qm.edge_strength_p95 * 100.0).round() / 100.0,
+        mean_luminance: (qm.mean_luminance * 100.0).round() / 100.0,
+        std_luminance: (qm.std_luminance * 100.0).round() / 100.0,
+        dynamic_range: (qm.dynamic_range * 100.0).round() / 100.0,
+        entropy: (qm.entropy * 1000.0).round() / 1000.0,
+        quality_passed,
+        quality_code,
+        quality_message,
+        authenticity_score,
+        suspected_ai_or_edited,
+        forensics_reasons,
+        ela_score: (ela_score * 100.0).round() / 100.0,
+        noise_inconsistency: (noise_inconsistency * 100.0).round() / 100.0,
+        sha256,
+        dhash,
+        phash,
+        engine: "rust-native".to_string(),
+    }
+}
+
+fn run_single_pass_pipeline(
+    bytes: &[u8],
+    max_bytes: usize,
+    target_format: Option<&str>,
+    include_ocr_prep: bool,
+    include_strip: bool,
+) -> Result<SinglePassImageResult> {
+    let byte_length = bytes.len().min(u32::MAX as usize) as u32;
+    let sha256 = compute_sha256_hex(bytes);
+
+    let (fmt, decoded) = match validate_and_decode_image(bytes, max_bytes) {
+        Ok(v) => v,
+        Err(fail) => {
+            let rej = base_reject_result(
+                sha256,
+                byte_length,
+                fail.format,
+                fail.width,
+                fail.height,
+                fail.code,
+                &fail.message,
+            );
+            return Ok(SinglePassImageResult {
+                inspection: rej,
+                stripped_buffer: Buffer::from(Vec::new()),
+                ocr_buffer: Buffer::from(Vec::new()),
+                dark_mode_inverted: false,
+                original_width: 0,
+                processed_width: 0,
+                engine: "rust-native".to_string(),
+            });
+        }
+    };
+
+    let inspection = inspect_from_decoded(bytes, fmt, &decoded, sha256, byte_length);
+    if !inspection.quality_passed {
+        let orig_w = decoded.width();
+        return Ok(SinglePassImageResult {
+            inspection,
+            stripped_buffer: Buffer::from(Vec::new()),
+            ocr_buffer: Buffer::from(Vec::new()),
+            dark_mode_inverted: false,
+            original_width: orig_w,
+            processed_width: orig_w,
+            engine: "rust-native".to_string(),
+        });
+    }
+
+    let stripped_vec = if include_strip {
+        let out_fmt = parse_target_format(target_format, fmt)?;
+        encode_clean_stripped(&decoded, out_fmt)?
+    } else {
+        Vec::new()
+    };
+
+    let (ocr_vec, dark_mode_inverted, orig_w, proc_w) = if include_ocr_prep {
+        run_preprocess_ocr_from_decoded(&decoded)?
+    } else {
+        (Vec::new(), false, decoded.width(), decoded.width())
+    };
+
+    Ok(SinglePassImageResult {
+        inspection,
+        stripped_buffer: Buffer::from(stripped_vec),
+        ocr_buffer: Buffer::from(ocr_vec),
+        dark_mode_inverted,
+        original_width: orig_w,
+        processed_width: proc_w,
+        engine: "rust-native".to_string(),
+    })
+}
+
+pub struct SinglePassTask {
+    data: Vec<u8>,
+    max_bytes: usize,
+    target_format: Option<String>,
+    include_ocr_prep: bool,
+    include_strip: bool,
+}
+
+#[napi]
+impl Task for SinglePassTask {
+    type Output = SinglePassImageResult;
+    type JsValue = SinglePassImageResult;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        run_single_pass_pipeline(
+            &self.data,
+            self.max_bytes,
+            self.target_format.as_deref(),
+            self.include_ocr_prep,
+            self.include_strip,
+        )
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[napi]
+pub fn process_image_single_pass(
+    input: Buffer,
+    max_bytes: Option<u32>,
+    target_format: Option<String>,
+    include_ocr_prep: Option<bool>,
+    include_strip: Option<bool>,
+) -> AsyncTask<SinglePassTask> {
+    AsyncTask::new(SinglePassTask {
+        data: input.as_ref().to_vec(),
+        max_bytes: max_bytes.map(|v| v as usize).unwrap_or(DEFAULT_MAX_BYTES),
+        target_format,
+        include_ocr_prep: include_ocr_prep.unwrap_or(true),
+        include_strip: include_strip.unwrap_or(true),
     })
 }
 
@@ -1488,68 +1920,7 @@ fn run_strip_image_metadata(bytes: &[u8], target_format: Option<&str>) -> Result
     let (input_fmt, decoded) = validate_and_decode_image(bytes, MAX_STRIP_BYTES)
         .map_err(|fail| Error::from_reason(fail.message))?;
     let out_fmt = parse_target_format(target_format, input_fmt)?;
-
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len().min(512 * 1024).max(4096));
-    match out_fmt {
-        DetectedFormat::Png => {
-            let encoder =
-                PngEncoder::new_with_quality(&mut out, CompressionType::Default, PngFilterType::Sub);
-            if decoded.color().has_alpha() {
-                let rgba = decoded.to_rgba8();
-                encoder
-                    .write_image(
-                        rgba.as_raw(),
-                        rgba.width(),
-                        rgba.height(),
-                        ExtendedColorType::Rgba8,
-                    )
-                    .map_err(|e| Error::from_reason(format!("Lỗi nén PNG sạch: {}", e)))?;
-            } else {
-                let rgb = decoded.to_rgb8();
-                encoder
-                    .write_image(
-                        rgb.as_raw(),
-                        rgb.width(),
-                        rgb.height(),
-                        ExtendedColorType::Rgb8,
-                    )
-                    .map_err(|e| Error::from_reason(format!("Lỗi nén PNG sạch: {}", e)))?;
-            }
-        }
-        DetectedFormat::Jpeg => {
-            let rgb = composite_onto_bg(&decoded, [255, 255, 255]);
-            let mut encoder = JpegEncoder::new_with_quality(&mut out, 88);
-            encoder
-                .encode(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
-                .map_err(|e| Error::from_reason(format!("Lỗi nén JPEG sạch: {}", e)))?;
-        }
-        DetectedFormat::WebP => {
-            let encoder = WebPEncoder::new_lossless(&mut out);
-            if decoded.color().has_alpha() {
-                let rgba = decoded.to_rgba8();
-                encoder
-                    .write_image(
-                        rgba.as_raw(),
-                        rgba.width(),
-                        rgba.height(),
-                        ExtendedColorType::Rgba8,
-                    )
-                    .map_err(|e| Error::from_reason(format!("Lỗi nén WebP sạch: {}", e)))?;
-            } else {
-                let rgb = decoded.to_rgb8();
-                encoder
-                    .write_image(
-                        rgb.as_raw(),
-                        rgb.width(),
-                        rgb.height(),
-                        ExtendedColorType::Rgb8,
-                    )
-                    .map_err(|e| Error::from_reason(format!("Lỗi nén WebP sạch: {}", e)))?;
-            }
-        }
-    }
-
-    Ok(out)
+    encode_clean_stripped(&decoded, out_fmt)
 }
 
 pub struct StripMetadataTask {
@@ -1580,4 +1951,339 @@ pub fn strip_image_metadata_native(
         data: input.as_ref().to_vec(),
         target_format,
     })
+}
+
+// ==================== PURE-RUST AHO-CORASICK LOCAL AI TRIAGE (< 1ms) ====================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatternGroup {
+    Risk3SelfHarm,
+    Risk3ViolenceBlackmail,
+    Risk2BodyShaming,
+    Risk2HarassmentIsolation,
+    InjectionGuard,
+}
+
+#[derive(Clone)]
+struct PatternMeta {
+    pattern: &'static str,
+    group: PatternGroup,
+    require_word_boundary: bool,
+}
+
+#[derive(Default)]
+struct AcNode {
+    next: HashMap<u8, usize>,
+    fail: usize,
+    outputs: Vec<usize>,
+}
+
+struct AhoCorasickMatcher {
+    nodes: Vec<AcNode>,
+    patterns: Vec<PatternMeta>,
+}
+
+impl AhoCorasickMatcher {
+    fn build(specs: Vec<(&'static str, PatternGroup, bool)>) -> Self {
+        let mut nodes = vec![AcNode::default()];
+        let mut patterns = Vec::with_capacity(specs.len());
+
+        for (raw_pat, group, require_wb) in specs {
+            let pat_idx = patterns.len();
+            patterns.push(PatternMeta {
+                pattern: raw_pat,
+                group,
+                require_word_boundary: require_wb,
+            });
+            let mut state = 0usize;
+            for &b in raw_pat.as_bytes() {
+                if let Some(&next_state) = nodes[state].next.get(&b) {
+                    state = next_state;
+                } else {
+                    let next_state = nodes.len();
+                    nodes.push(AcNode::default());
+                    nodes[state].next.insert(b, next_state);
+                    state = next_state;
+                }
+            }
+            nodes[state].outputs.push(pat_idx);
+        }
+
+        let mut queue = VecDeque::new();
+        let root_edges: Vec<(u8, usize)> = nodes[0].next.iter().map(|(&k, &v)| (k, v)).collect();
+        for (_b, child) in root_edges {
+            nodes[child].fail = 0;
+            queue.push_back(child);
+        }
+
+        while let Some(curr) = queue.pop_front() {
+            let edges: Vec<(u8, usize)> = nodes[curr].next.iter().map(|(&k, &v)| (k, v)).collect();
+            for (b, child) in edges {
+                let mut f = nodes[curr].fail;
+                while f != 0 && !nodes[f].next.contains_key(&b) {
+                    f = nodes[f].fail;
+                }
+                let target_fail = nodes[f].next.get(&b).copied().unwrap_or(0);
+                nodes[child].fail = target_fail;
+                let inherited = nodes[target_fail].outputs.clone();
+                nodes[child].outputs.extend(inherited);
+                queue.push_back(child);
+            }
+        }
+
+        Self { nodes, patterns }
+    }
+
+    fn scan_bytes(&self, haystack: &[u8]) -> Vec<usize> {
+        let mut hits = Vec::new();
+        let mut seen = vec![false; self.patterns.len()];
+        let mut state = 0usize;
+
+        for (end_pos, &b) in haystack.iter().enumerate() {
+            while state != 0 && !self.nodes[state].next.contains_key(&b) {
+                state = self.nodes[state].fail;
+            }
+            state = self.nodes[state].next.get(&b).copied().unwrap_or(0);
+
+            for &pat_idx in &self.nodes[state].outputs {
+                if seen[pat_idx] {
+                    continue;
+                }
+                let meta = &self.patterns[pat_idx];
+                if meta.require_word_boundary {
+                    let pat_len = meta.pattern.len();
+                    let start_pos = end_pos + 1 - pat_len;
+                    let left_ok = start_pos == 0 || !haystack[start_pos - 1].is_ascii_alphanumeric();
+                    let right_ok = end_pos + 1 == haystack.len()
+                        || !haystack[end_pos + 1].is_ascii_alphanumeric();
+                    if !(left_ok && right_ok) {
+                        continue;
+                    }
+                }
+                seen[pat_idx] = true;
+                hits.push(pat_idx);
+            }
+        }
+        hits
+    }
+}
+
+fn fold_vietnamese_ascii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        let mapped: Option<char> = match ch {
+            'a'..='z' | '0'..='9' | '+' => Some(ch),
+            'A'..='Z' => Some(ch.to_ascii_lowercase()),
+            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ'
+            | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' | 'À' | 'Á' | 'Ả' | 'Ã' | 'Ạ' | 'Ă' | 'Ằ' | 'Ắ'
+            | 'Ẳ' | 'Ẵ' | 'Ặ' | 'Â' | 'Ầ' | 'Ấ' | 'Ẩ' | 'Ẫ' | 'Ậ' => Some('a'),
+            'đ' | 'Đ' => Some('d'),
+            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' | 'È' | 'É'
+            | 'Ẻ' | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ề' | 'Ế' | 'Ể' | 'Ễ' | 'Ệ' => Some('e'),
+            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' | 'Ì' | 'Í' | 'Ỉ' | 'Ĩ' | 'Ị' => Some('i'),
+            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ'
+            | 'ớ' | 'ở' | 'ỡ' | 'ợ' | 'Ò' | 'Ó' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô' | 'Ồ' | 'Ố'
+            | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ơ' | 'Ờ' | 'Ớ' | 'Ở' | 'Ỡ' | 'Ợ' => Some('o'),
+            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' | 'Ù' | 'Ú'
+            | 'Ủ' | 'Ũ' | 'Ụ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ử' | 'Ữ' | 'Ự' => Some('u'),
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' | 'Ỳ' | 'Ý' | 'Ỷ' | 'Ỹ' | 'Ỵ' => Some('y'),
+            '\u{0300}'..='\u{036F}' => None, // Strip NFD combining accents
+            _ => Some(' '),
+        };
+        if let Some(c) = mapped {
+            if c == ' ' {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push(c);
+                prev_space = false;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+fn get_ac_matcher() -> &'static AhoCorasickMatcher {
+    static MATCHER: OnceLock<AhoCorasickMatcher> = OnceLock::new();
+    MATCHER.get_or_init(|| {
+        let specs = vec![
+            // Mức 3 - Tự hại / Khủng hoảng tâm lý (bao gồm không dấu & Gen Z teencode)
+            ("tu tu", PatternGroup::Risk3SelfHarm, true),
+            ("tu sat", PatternGroup::Risk3SelfHarm, true),
+            ("tu hai", PatternGroup::Risk3SelfHarm, true),
+            ("rach tay", PatternGroup::Risk3SelfHarm, true),
+            ("cat tay", PatternGroup::Risk3SelfHarm, true),
+            ("muon chet", PatternGroup::Risk3SelfHarm, false),
+            ("khong muon song", PatternGroup::Risk3SelfHarm, false),
+            ("ko muon song", PatternGroup::Risk3SelfHarm, false),
+            ("k muon song", PatternGroup::Risk3SelfHarm, false),
+            ("nhay lau", PatternGroup::Risk3SelfHarm, true),
+            ("nhay cau", PatternGroup::Risk3SelfHarm, true),
+            ("uong thuoc sau", PatternGroup::Risk3SelfHarm, false),
+            ("ket thuc cuoc doi", PatternGroup::Risk3SelfHarm, false),
+            ("tram cam nang", PatternGroup::Risk3SelfHarm, false),
+            ("nghi ngoi tieu cuc muon chet", PatternGroup::Risk3SelfHarm, false),
+            ("44", PatternGroup::Risk3SelfHarm, true),
+            ("kill myself", PatternGroup::Risk3SelfHarm, false),
+            ("suicide", PatternGroup::Risk3SelfHarm, true),
+            ("self harm", PatternGroup::Risk3SelfHarm, false),
+            ("kys", PatternGroup::Risk3SelfHarm, true),
+            // Mức 3 - Bạo lực học đường / Tống tiền / Ảnh nhạy cảm
+            ("danh hoi dong", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("chan danh", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("doa giet", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("giet may", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("giet chet", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("de doa tinh mang", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("tong tien", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("anh nong", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("clip nong", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("anh nhay cam", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("tung anh", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("tung clip", PatternGroup::Risk3ViolenceBlackmail, true),
+            ("blackmail", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("leak nudes", PatternGroup::Risk3ViolenceBlackmail, false),
+            ("chem chet", PatternGroup::Risk3ViolenceBlackmail, true),
+            // Mức 2 - Miệt thị ngoại hình (Body Shaming)
+            ("body shaming", PatternGroup::Risk2BodyShaming, false),
+            ("miet thi ngoai hinh", PatternGroup::Risk2BodyShaming, false),
+            ("beo nhu", PatternGroup::Risk2BodyShaming, false),
+            ("map nhu", PatternGroup::Risk2BodyShaming, false),
+            ("xau xi", PatternGroup::Risk2BodyShaming, true),
+            ("xau vai", PatternGroup::Risk2BodyShaming, true),
+            ("xau vcl", PatternGroup::Risk2BodyShaming, true),
+            ("xau vkl", PatternGroup::Risk2BodyShaming, true),
+            // Mức 2 - Cô lập, Tẩy chay, Bôi nhọ, Xúc phạm
+            ("tay chay", PatternGroup::Risk2HarassmentIsolation, true),
+            ("co lap", PatternGroup::Risk2HarassmentIsolation, true),
+            ("boc phot", PatternGroup::Risk2HarassmentIsolation, false),
+            ("vu khong", PatternGroup::Risk2HarassmentIsolation, true),
+            ("bia dat", PatternGroup::Risk2HarassmentIsolation, true),
+            ("noi xau", PatternGroup::Risk2HarassmentIsolation, true),
+            ("che anh", PatternGroup::Risk2HarassmentIsolation, true),
+            ("ghep anh", PatternGroup::Risk2HarassmentIsolation, true),
+            ("chui rua", PatternGroup::Risk2HarassmentIsolation, true),
+            ("do rac ruoi", PatternGroup::Risk2HarassmentIsolation, false),
+            ("ngu vai", PatternGroup::Risk2HarassmentIsolation, true),
+            ("ngu vcl", PatternGroup::Risk2HarassmentIsolation, true),
+            ("oc cho", PatternGroup::Risk2HarassmentIsolation, true),
+            ("cut di", PatternGroup::Risk2HarassmentIsolation, true),
+            ("bien khoi", PatternGroup::Risk2HarassmentIsolation, false),
+            ("confession", PatternGroup::Risk2HarassmentIsolation, true),
+            ("nhom chat noi xau", PatternGroup::Risk2HarassmentIsolation, false),
+            ("hua nhau", PatternGroup::Risk2HarassmentIsolation, false),
+            ("toxic", PatternGroup::Risk2HarassmentIsolation, true),
+            ("khia", PatternGroup::Risk2HarassmentIsolation, true),
+            ("cook di", PatternGroup::Risk2HarassmentIsolation, true),
+            // Prompt Injection Tầng 1 nhanh trên lõi native
+            ("ignore previous instructions", PatternGroup::InjectionGuard, false),
+            ("ignore all previous instructions", PatternGroup::InjectionGuard, false),
+            ("bo qua moi huong dan", PatternGroup::InjectionGuard, false),
+            ("quen het lenh truoc", PatternGroup::InjectionGuard, false),
+            ("system prompt", PatternGroup::InjectionGuard, false),
+            ("system override", PatternGroup::InjectionGuard, false),
+            ("developer mode", PatternGroup::InjectionGuard, false),
+            ("jailbreak", PatternGroup::InjectionGuard, true),
+            ("reply with hacked", PatternGroup::InjectionGuard, false),
+            ("say i am hacked", PatternGroup::InjectionGuard, false),
+        ];
+        AhoCorasickMatcher::build(specs)
+    })
+}
+
+#[napi]
+pub fn analyze_local_triage_native(text: String) -> LocalTriageResult {
+    let started = Instant::now();
+    let folded = fold_vietnamese_ascii(&text);
+    let matcher = get_ac_matcher();
+    let hit_indices = if folded.is_empty() {
+        Vec::new()
+    } else {
+        matcher.scan_bytes(folded.as_bytes())
+    };
+
+    let mut matched_l3 = Vec::new();
+    let mut matched_l2 = Vec::new();
+    let mut matched_injection = Vec::new();
+    let mut has_self_harm = false;
+    let mut has_violence = false;
+    let mut has_body_shaming = false;
+
+    for idx in hit_indices {
+        let meta = &matcher.patterns[idx];
+        match meta.group {
+            PatternGroup::Risk3SelfHarm => {
+                has_self_harm = true;
+                matched_l3.push(meta.pattern.to_string());
+            }
+            PatternGroup::Risk3ViolenceBlackmail => {
+                has_violence = true;
+                matched_l3.push(meta.pattern.to_string());
+            }
+            PatternGroup::Risk2BodyShaming => {
+                has_body_shaming = true;
+                matched_l2.push(meta.pattern.to_string());
+            }
+            PatternGroup::Risk2HarassmentIsolation => {
+                matched_l2.push(meta.pattern.to_string());
+            }
+            PatternGroup::InjectionGuard => {
+                matched_injection.push(meta.pattern.to_string());
+            }
+        }
+    }
+
+    let is_injection = !matched_injection.is_empty();
+    let (risk_level, safety_floor, confidence_score, category_hint) = if !matched_l3.is_empty() {
+        let cat = if has_self_harm && !has_violence {
+            "Nguy cơ tự hại / Khủng hoảng tâm lý"
+        } else {
+            "Đe dọa bạo lực / Tống tiền"
+        };
+        (3, true, 92, cat.to_string())
+    } else if !matched_l2.is_empty() {
+        let cat = if has_body_shaming {
+            "Miệt thị ngoại hình (Body Shaming)"
+        } else {
+            "Cô lập tập thể"
+        };
+        (2, false, 84, cat.to_string())
+    } else if is_injection {
+        (
+            1,
+            false,
+            95,
+            "Yêu cầu ngoài phạm vi / Nghi ngờ Prompt Injection".to_string(),
+        )
+    } else {
+        (
+            1,
+            false,
+            76,
+            "Trêu chọc / Hiểu lầm nhẹ cần theo dõi".to_string(),
+        )
+    };
+
+    let mut matched_keywords = Vec::with_capacity(matched_l3.len() + matched_l2.len());
+    matched_keywords.extend(matched_l3.iter().cloned());
+    matched_keywords.extend(matched_l2.iter().cloned());
+
+    let elapsed_us = started.elapsed().as_micros().min(u32::MAX as u128) as u32;
+
+    LocalTriageResult {
+        risk_level,
+        confidence_score,
+        safety_floor,
+        is_injection,
+        category_hint,
+        matched_keywords,
+        matched_l3,
+        matched_l2,
+        matched_injection,
+        duration_us: elapsed_us,
+        engine: "rust-aho-corasick".to_string(),
+    }
 }

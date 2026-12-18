@@ -3,36 +3,45 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const { spawnSync, spawn } = require('node:child_process');
 const sharp = require('sharp');
-const { createWorker } = require('tesseract.js');
+const { createWorker, PSM } = require('tesseract.js');
 const nativeCore = require('./nativeCore');
 
-const DEFAULT_TESSDATA_DIR = path.join(os.tmpdir(), 'safeschool-tessdata-v1');
+const ASSETS_OCR_MODELS_DIR = path.join(__dirname, '..', '..', 'assets', 'ocr_models');
+const DEFAULT_TESSDATA_DIR = path.join(os.tmpdir(), 'safeschool-tessdata-v2');
 
-function ensureLocalTrainedData(targetDir = DEFAULT_TESSDATA_DIR) {
-  fs.mkdirSync(targetDir, { recursive: true });
+function hasValidGzTrainedData(dir, codes = ['vie', 'eng']) {
+  if (!dir || !fs.existsSync(dir)) return false;
+  return codes.every((code) => {
+    const file = path.join(dir, `${code}.traineddata.gz`);
+    try {
+      return fs.existsSync(file) && fs.statSync(file).size > 1000;
+    } catch {
+      return false;
+    }
+  });
+}
 
-  const langPacks = [
-    {
-      code: 'vie',
-      src: path.join(
-        path.dirname(require.resolve('@tesseract.js-data/vie/package.json')),
-        '4.0.0_best_int',
-        'vie.traineddata.gz'
-      ),
-    },
-    {
-      code: 'eng',
-      src: path.join(
-        path.dirname(require.resolve('@tesseract.js-data/eng/package.json')),
-        '4.0.0_best_int',
-        'eng.traineddata.gz'
-      ),
-    },
-  ];
+function resolveTrainedDataPath(code) {
+  const bundled = path.join(ASSETS_OCR_MODELS_DIR, `${code}.traineddata.gz`);
+  if (fs.existsSync(bundled) && fs.statSync(bundled).size > 1000) {
+    return bundled;
+  }
+  const pkgName = code === 'vie' ? '@tesseract.js-data/vie/package.json' : '@tesseract.js-data/eng/package.json';
+  return path.join(path.dirname(require.resolve(pkgName)), '4.0.0_best_int', `${code}.traineddata.gz`);
+}
 
-  for (const pack of langPacks) {
-    const dest = path.join(targetDir, `${pack.code}.traineddata.gz`);
+function ensureLocalTrainedData(targetDir) {
+  if (!targetDir && hasValidGzTrainedData(ASSETS_OCR_MODELS_DIR)) {
+    return ASSETS_OCR_MODELS_DIR;
+  }
+  const destDir = targetDir || DEFAULT_TESSDATA_DIR;
+  fs.mkdirSync(destDir, { recursive: true });
+
+  for (const code of ['vie', 'eng']) {
+    const src = resolveTrainedDataPath(code);
+    const dest = path.join(destDir, `${code}.traineddata.gz`);
     let needsCopy = !fs.existsSync(dest);
     if (!needsCopy) {
       try {
@@ -41,94 +50,93 @@ function ensureLocalTrainedData(targetDir = DEFAULT_TESSDATA_DIR) {
         needsCopy = true;
       }
     }
-    if (needsCopy) {
+    if (needsCopy && path.resolve(src) !== path.resolve(dest)) {
       const tmpDest = `${dest}.tmp-${process.pid}`;
-      fs.copyFileSync(pack.src, tmpDest);
+      fs.copyFileSync(src, tmpDest);
       fs.renameSync(tmpDest, dest);
     }
   }
 
-  return targetDir;
+  return destDir;
 }
 
-/**
- * Tiền xử lý ảnh chụp màn hình Messenger / Zalo / Facebook / TikTok trước khi đưa vào Tesseract:
- * - Tự động nhận diện nền tối (Dark Mode) để đảo màu thành chữ đen nền trắng
- * - Co giãn kích thước tối ưu cho dấu tiếng Việt (upscale ảnh nhỏ, giới hạn ảnh quá lớn)
- * - Chuyển ảnh xám, tăng tương phản và làm nét nhẹ
- */
-async function preprocessImageForOcrSharpFallback(imageBuffer) {
-  const base = sharp(imageBuffer, { failOn: 'none' }).rotate();
-  const [meta, rawStats] = await Promise.all([base.metadata(), base.stats()]);
-  let avgLuminance = 255;
-  if (rawStats.isOpaque === false) {
-    const flatGray = await sharp(imageBuffer, { failOn: 'none' })
-      .rotate()
-      .flatten({ background: '#ffffff' })
-      .grayscale()
-      .raw()
-      .toBuffer();
-    if (flatGray.length > 0) {
-      let sum = 0;
-      for (let i = 0; i < flatGray.length; i += 1) {
-        sum += flatGray[i];
-      }
-      avgLuminance = sum / flatGray.length;
-    }
-  } else {
-    const channels = rawStats.channels || [];
-    const rgbMeans = channels.slice(0, 3).map((c) => Number(c?.mean ?? 255));
-    if (rgbMeans.length > 0) {
-      avgLuminance = rgbMeans.reduce((sum, val) => sum + val, 0) / rgbMeans.length;
-    }
+function detectNativeTesseractCli() {
+  if (process.env.OCR_USE_NATIVE_CLI === 'false') {
+    return { available: false, hasVie: false };
   }
-  const darkModeInverted = avgLuminance < 115;
-
-  const origWidth = Number(meta.width || 0);
-  let targetWidth = origWidth;
-  if (origWidth > 0 && origWidth < 1000) {
-    targetWidth = Math.min(2000, origWidth * 2);
-  } else if (origWidth > 2000) {
-    targetWidth = 2000;
-  }
-
-  let pipeline = sharp(imageBuffer, { failOn: 'none' }).rotate().flatten({
-    background: darkModeInverted ? '#0f172a' : '#ffffff',
-  });
-
-  if (targetWidth > 0 && targetWidth !== origWidth) {
-    pipeline = pipeline.resize({
-      width: targetWidth,
-      kernel: sharp.kernel.lanczos3,
-      withoutEnlargement: false,
+  try {
+    const ver = spawnSync('tesseract', ['--version'], {
+      timeout: 1500,
+      windowsHide: true,
+      encoding: 'utf8',
     });
+    if (ver.status !== 0) return { available: false, hasVie: false };
+    const langs = spawnSync('tesseract', ['--list-langs'], {
+      timeout: 1500,
+      windowsHide: true,
+      encoding: 'utf8',
+    });
+    const out = `${langs.stdout || ''}\n${langs.stderr || ''}`.toLowerCase();
+    return {
+      available: true,
+      hasVie: /\bvie\b/.test(out),
+    };
+  } catch {
+    return { available: false, hasVie: false };
   }
+}
 
-  pipeline = pipeline.grayscale();
-  if (darkModeInverted) {
-    pipeline = pipeline.negate({ alpha: false });
-  }
+function runNativeTesseractCli(pngBuffer, { lang = 'vie', psm = 6 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      'tesseract',
+      ['stdin', 'stdout', '-l', lang, '--psm', String(psm), '--dpi', '300', '-c', 'preserve_interword_spaces=1'],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      }
+    );
 
-  const processedBuffer = await pipeline
-    .normalize()
-    .linear(1.18, -12)
-    .sharpen({ sigma: 0.75 })
-    .png({ compressionLevel: 6 })
-    .toBuffer();
+    const outChunks = [];
+    const errChunks = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore kill error
+      }
+      reject(new Error('Native Tesseract CLI timeout'));
+    }, 10000);
 
-  return {
-    buffer: processedBuffer,
-    darkModeInverted,
-    originalWidth: origWidth,
-    processedWidth: targetWidth || origWidth,
-    engine: 'sharp-fallback',
-  };
+    child.stdout.on('data', (chunk) => outChunks.push(chunk));
+    child.stderr.on('data', (chunk) => errChunks.push(chunk));
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        reject(new Error(`Tesseract CLI exited ${code}: ${Buffer.concat(errChunks).toString('utf8')}`));
+        return;
+      }
+      resolve(Buffer.concat(outChunks).toString('utf8'));
+    });
+
+    child.stdin.end(pngBuffer);
+  });
 }
 
 /**
- * Tiền xử lý ảnh chụp màn hình Messenger / Zalo / Facebook / TikTok hoàn toàn trên RAM (zero disk leak cho ảnh tải lên):
- * - Ưu tiên Rust nativeCore.preprocessImageForOcrNative (giới hạn đồng thời qua runWithNativeConcurrency)
- * - Tự động nhận diện nền tối (Dark Mode) để đảo màu thành chữ đen nền trắng
+ * Tiền xử lý ảnh chụp màn hình Messenger / Zalo / Facebook / TikTok hoàn toàn trên RAM (zero disk leak):
+ * - Ưu tiên Rust nativeCore.preprocessImageForOcrNative (tính cả chroma-aware Dark Mode + 2x Lanczos3 + 16px white padding)
  */
 async function preprocessImageForOcr(imageBuffer) {
   if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
@@ -142,7 +150,7 @@ async function preprocessImageForOcr(imageBuffer) {
         return nativeResult;
       }
     } catch {
-      // Fallback sang Sharp trên RAM nếu native không khả dụng
+      // Fallback sang Sharp bên dưới
     }
   }
 
@@ -150,108 +158,319 @@ async function preprocessImageForOcr(imageBuffer) {
     typeof nativeCore.runWithNativeConcurrency === 'function'
       ? nativeCore.runWithNativeConcurrency
       : (fn) => fn();
-  return runBounded(() => preprocessImageForOcrSharpFallback(imageBuffer));
+  return runBounded(async () => {
+    const meta = await sharp(imageBuffer, { failOn: 'none' }).rotate().metadata();
+    const origWidth = Number(meta.width || 0);
+    const targetW =
+      origWidth > 0 && origWidth < 1200
+        ? Math.min(2200, origWidth * 2)
+        : Math.min(2200, origWidth || 1200);
+    const processedBuffer = await sharp(imageBuffer, { failOn: 'none' })
+      .rotate()
+      .flatten({ background: '#ffffff' })
+      .resize({ width: targetW, kernel: sharp.kernel.lanczos3 })
+      .grayscale()
+      .normalize()
+      .extend({ top: 16, bottom: 16, left: 16, right: 16, background: '#ffffff' })
+      .png({ compressionLevel: 6 })
+      .toBuffer();
+
+    return {
+      buffer: processedBuffer,
+      darkModeInverted: false,
+      originalWidth: origWidth,
+      processedWidth: targetW,
+      engine: 'sharp-fallback',
+    };
+  });
 }
 
+const STATUS_BAR_CHROME_RE =
+  /^(?:\s*(?:(?:[01]?\d|2[0-3]):[0-5]\d|4G|5G|LTE|Wi-?Fi|VoLTE|\d{1,3}%|[◀▶◄►●•°©®™✕✖✓☐|_-])\s*){2,}$/i;
+const BATTERY_ICON_ONLY_RE = /^(?:[◀▶◄►●•°©®™✕✖✓☐|\s_-]|4G|5G|LTE|\d{1,3}%){1,4}$/i;
+
+/**
+ * Hậu xử lý văn bản tiếng Việt cục bộ:
+ * - Chuẩn hóa Unicode về NFC
+ * - Gỡ ký tự nhiễu rác biểu tượng trạng thái điện thoại (pin/sóng wifi/nút điều hướng rìa khung chat)
+ */
 function cleanOcrText(rawText) {
-  return String(rawText || '')
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
-    .filter((line, idx, arr) => line.length > 0 || (idx > 0 && arr[idx - 1].length > 0))
+  const nfc = String(rawText || '').normalize('NFC').replace(/\r\n/g, '\n');
+  const rawLines = nfc.split('\n');
+  const cleanedLines = [];
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    let line = rawLines[i]
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/[◀▶◄►©®™✓✕✖☐]+/g, ' ')
+      .replace(/[ \t]+/g, ' ')
+      .trim();
+
+    if (!line) {
+      if (cleanedLines.length > 0 && cleanedLines[cleanedLines.length - 1] !== '') {
+        cleanedLines.push('');
+      }
+      continue;
+    }
+
+    const isBoundaryLine = i === 0 || i === rawLines.length - 1;
+    if (isBoundaryLine && (STATUS_BAR_CHROME_RE.test(line) || BATTERY_ICON_ONLY_RE.test(line))) {
+      continue;
+    }
+
+    // Bỏ dòng chỉ gồm 1 ký tự nhiễu phi chữ/số đứng lẻ
+    if (line.length <= 2 && !/[\p{L}\p{N}]/u.test(line)) {
+      continue;
+    }
+
+    cleanedLines.push(line);
+  }
+
+  return cleanedLines
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
-    .trim();
+    .trim()
+    .normalize('NFC');
+}
+
+function resolveWorkerPoolSize() {
+  const parsed = Number.parseInt(String(process.env.OCR_WORKER_POOL_SIZE || '1'), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 1;
+  return Math.min(2, parsed);
 }
 
 function createOcrService(options = {}) {
-  const enabled = options.enabled !== undefined ? Boolean(options.enabled) : process.env.OCR_ENABLED !== 'false';
-  const tessdataDir = options.tessdataDir || DEFAULT_TESSDATA_DIR;
+  const enabled =
+    options.enabled !== undefined ? Boolean(options.enabled) : process.env.OCR_ENABLED !== 'false';
+  const tessdataDir = options.tessdataDir || (hasValidGzTrainedData(ASSETS_OCR_MODELS_DIR) ? ASSETS_OCR_MODELS_DIR : DEFAULT_TESSDATA_DIR);
+  const poolSize = options.poolSize ? Math.max(1, Math.min(2, Number(options.poolSize))) : resolveWorkerPoolSize();
+  const nativeCli = options.useNativeCli === false ? { available: false, hasVie: false } : detectNativeTesseractCli();
+  const useNativeCli = Boolean(nativeCli.available && nativeCli.hasVie);
 
-  let workerPromise = null;
-  let queuePromise = Promise.resolve();
+  const workerSlots = [];
+  let slotWaiters = [];
+  let warmedUp = false;
+  let warmUpPromise = null;
+  let cacheDirForWasm = null;
 
-  async function getWorker() {
-    if (!workerPromise) {
-      workerPromise = (async () => {
-        const localDir = ensureLocalTrainedData(tessdataDir);
-        const worker = await createWorker('vie+eng', 1, {
-          langPath: localDir,
-          cachePath: localDir,
-          gzip: true,
-        });
-        return worker;
+  function ensureCacheWritableDir() {
+    if (cacheDirForWasm) return cacheDirForWasm;
+    ensureLocalTrainedData(tessdataDir);
+    fs.mkdirSync(DEFAULT_TESSDATA_DIR, { recursive: true });
+    cacheDirForWasm = DEFAULT_TESSDATA_DIR;
+    return cacheDirForWasm;
+  }
+
+  async function spawnWasmWorker() {
+    const localLangDir = ensureLocalTrainedData(tessdataDir);
+    const cacheDir = ensureCacheWritableDir();
+    const worker = await createWorker('vie', 1, {
+      langPath: localLangDir,
+      cachePath: cacheDir,
+      gzip: true,
+    });
+    await worker.setParameters({
+      tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+      user_defined_dpi: '300',
+      preserve_interword_spaces: '1',
+    });
+    return worker;
+  }
+
+  async function ensurePoolInitialized() {
+    if (useNativeCli) {
+      warmedUp = true;
+      return;
+    }
+    if (!warmUpPromise) {
+      warmUpPromise = (async () => {
+        for (let i = workerSlots.length; i < poolSize; i += 1) {
+          const w = await spawnWasmWorker();
+          workerSlots.push({ worker: w, busy: false });
+        }
+        warmedUp = true;
       })().catch((err) => {
-        workerPromise = null;
+        warmUpPromise = null;
         throw err;
       });
     }
-    return workerPromise;
+    await warmUpPromise;
   }
 
-  function enqueue(taskFn) {
-    const next = queuePromise.then(taskFn, taskFn);
-    queuePromise = next.catch(() => {});
-    return next;
+  async function acquireWorkerSlot() {
+    await ensurePoolInitialized();
+    const free = workerSlots.find((s) => !s.busy);
+    if (free) {
+      free.busy = true;
+      return free;
+    }
+    return new Promise((resolve) => {
+      slotWaiters.push((slot) => {
+        slot.busy = true;
+        resolve(slot);
+      });
+    });
   }
 
-  async function extractText(imageBuffer) {
+  function releaseWorkerSlot(slot) {
+    if (!slot) return;
+    const next = slotWaiters.shift();
+    if (next) {
+      next(slot);
+      return;
+    }
+    slot.busy = false;
+  }
+
+  async function recognizeWithWasmPool(pngBuffer) {
+    const slot = await acquireWorkerSlot();
+    try {
+      await slot.worker.setParameters({
+        tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+        user_defined_dpi: '300',
+        preserve_interword_spaces: '1',
+      });
+      const primary = await slot.worker.recognize(pngBuffer);
+      let bestText = cleanOcrText(primary?.data?.text || '');
+      let bestConf = Math.max(0, Math.min(100, Math.round(Number(primary?.data?.confidence || 0))));
+
+      // Auto fallback sang PSM 3 (AUTO) nếu confidence < 60% hoặc rỗng
+      if (bestConf < 60 || bestText.length < 4) {
+        await slot.worker.setParameters({
+          tessedit_pageseg_mode: PSM.AUTO,
+          user_defined_dpi: '300',
+          preserve_interword_spaces: '1',
+        });
+        const retry = await slot.worker.recognize(pngBuffer);
+        const retryText = cleanOcrText(retry?.data?.text || '');
+        const retryConf = Math.max(0, Math.min(100, Math.round(Number(retry?.data?.confidence || 0))));
+        if (
+          (retryText.length > bestText.length && retryConf >= bestConf - 5) ||
+          (retryConf > bestConf + 8 && retryText.length >= 4)
+        ) {
+          bestText = retryText;
+          bestConf = retryConf;
+        }
+      }
+
+      return { text: bestText, confidence: bestConf, backend: 'tesseract-wasm-pool' };
+    } finally {
+      releaseWorkerSlot(slot);
+    }
+  }
+
+  async function recognizeWithNativeCli(pngBuffer) {
+    const rawPrimary = await runNativeTesseractCli(pngBuffer, { lang: 'vie', psm: 6 });
+    let bestText = cleanOcrText(rawPrimary);
+    let estConf = bestText.length >= 6 ? 90 : bestText.length > 0 ? 60 : 0;
+
+    if (bestText.length < 4) {
+      const rawRetry = await runNativeTesseractCli(pngBuffer, { lang: 'vie', psm: 3 });
+      const retryText = cleanOcrText(rawRetry);
+      if (retryText.length > bestText.length) {
+        bestText = retryText;
+        estConf = bestText.length >= 6 ? 88 : 65;
+      }
+    }
+    return { text: bestText, confidence: estConf, backend: 'tesseract-native-cli' };
+  }
+
+  async function extractText(imageBuffer, extractOptions = {}) {
     if (!enabled) {
       return {
         text: '',
         confidence: 0,
+        ocrConfidence: 0,
         durationMs: 0,
+        ocrDurationMs: 0,
         darkModeInverted: false,
         skipped: true,
       };
     }
 
     const startedAt = Date.now();
-    const preprocessed = await preprocessImageForOcr(imageBuffer);
+    const preprocessed =
+      extractOptions?.preprocessed &&
+      Buffer.isBuffer(extractOptions.preprocessed.buffer) &&
+      extractOptions.preprocessed.buffer.length > 0
+        ? extractOptions.preprocessed
+        : await preprocessImageForOcr(imageBuffer);
+
     const runBounded =
       typeof nativeCore.runWithNativeConcurrency === 'function'
         ? nativeCore.runWithNativeConcurrency
         : (fn) => fn();
 
-    return enqueue(() =>
-      runBounded(async () => {
-        const worker = await getWorker();
-        const { data } = await worker.recognize(preprocessed.buffer);
-        const text = cleanOcrText(data?.text || '');
-        const confidence = Math.max(0, Math.min(100, Math.round(Number(data?.confidence || 0))));
-        return {
-          text,
-          confidence,
-          durationMs: Date.now() - startedAt,
-          darkModeInverted: preprocessed.darkModeInverted,
-          engine: preprocessed.engine || 'sharp',
-          skipped: false,
-        };
-      })
-    );
+    const rec = await runBounded(async () => {
+      if (useNativeCli) {
+        try {
+          return await recognizeWithNativeCli(preprocessed.buffer);
+        } catch {
+          return recognizeWithWasmPool(preprocessed.buffer);
+        }
+      }
+      return recognizeWithWasmPool(preprocessed.buffer);
+    });
+
+    const totalMs = Math.max(1, Date.now() - startedAt);
+    return {
+      text: rec.text,
+      confidence: rec.confidence,
+      ocrConfidence: rec.confidence,
+      durationMs: totalMs,
+      ocrDurationMs: totalMs,
+      darkModeInverted: Boolean(preprocessed.darkModeInverted),
+      engine: `${preprocessed.engine || 'rust-native'}+${rec.backend}`,
+      skipped: false,
+    };
+  }
+
+  async function warmUp() {
+    if (!enabled) return false;
+    try {
+      await ensurePoolInitialized();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async function terminate() {
-    if (!workerPromise) return;
-    const pending = workerPromise;
-    workerPromise = null;
-    try {
-      const worker = await pending;
-      await worker.terminate();
-    } catch {
-      // Bỏ qua lỗi khi đóng worker
+    warmedUp = false;
+    const pendingWarm = warmUpPromise;
+    warmUpPromise = null;
+    if (pendingWarm) {
+      await pendingWarm.catch(() => {});
+    }
+    const slots = workerSlots.splice(0, workerSlots.length);
+    slotWaiters = [];
+    for (const slot of slots) {
+      try {
+        await slot.worker.terminate();
+      } catch {
+        // Bỏ qua lỗi khi đóng worker
+      }
     }
   }
 
   return {
     enabled,
     extractText,
+    warmUp,
     terminate,
-    isReady: () => Boolean(workerPromise),
+    isReady: () => (enabled ? useNativeCli || warmedUp : true),
+    getStatus: () => ({
+      enabled,
+      ready: enabled ? useNativeCli || warmedUp : true,
+      backend: !enabled ? 'disabled' : useNativeCli ? 'tesseract-native-cli' : 'tesseract-wasm-pool',
+      poolSize: useNativeCli ? 1 : workerSlots.length || poolSize,
+      modelsDir: tessdataDir,
+    }),
   };
 }
 
 module.exports = {
+  ASSETS_OCR_MODELS_DIR,
   ensureLocalTrainedData,
   preprocessImageForOcr,
   cleanOcrText,

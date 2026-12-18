@@ -1,0 +1,33 @@
+{
+  "name": "SafeSchool AI - Lá Chắn Số Học Đường",
+  "short_name": "SafeSchool",
+  "description": "Nền tảng hỗ trợ tâm lý học đường ẩn danh, phát hiện bắt nạt trực tuyến & sơ cứu tâm lý 24/7",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0b1120",
+  "theme_color": "#0f766e",
+  "lang": "vi",
+  "categories": ["education", "health", "safety"],
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

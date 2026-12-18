@@ -37,13 +37,21 @@ WORKDIR /app
 ENV NODE_ENV=production \
     PORT=3000
 
+# Install native Tesseract OCR + Vietnamese/English language packs (fast native CLI + zero network)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tesseract-ocr \
+    tesseract-ocr-vie \
+    tesseract-ocr-eng \
+  && rm -rf /var/lib/apt/lists/*
+
 # Copy runtime dependencies and compiled Rust native addon with non-root ownership
 COPY --from=builder --chown=node:node /app/node_modules ./node_modules
 COPY --from=builder --chown=node:node /app/native_core/safeschool_native.node ./native_core/safeschool_native.node
 COPY --from=builder --chown=node:node /app/native_core/index.js ./native_core/index.js
 
-# Copy application source and assets
+# Copy application source and offline OCR assets
 COPY --chown=node:node package.json tailwind.config.js database.js server.js ./
+COPY --chown=node:node assets ./assets
 COPY --chown=node:node src ./src
 COPY --chown=node:node public ./public
 
@@ -55,6 +63,6 @@ USER node
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/healthz').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 CMD ["node", "server.js"]

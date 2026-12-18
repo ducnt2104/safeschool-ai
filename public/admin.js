@@ -586,9 +586,15 @@
         : 100;
       const tags = Array.isArray(item.tags) ? item.tags : [];
       let badgesRow = null;
-      if (item.suspectedAiOrEdited || item.isChatLocked || item.deleteProposed || tags.length > 0) {
+      if (item.suspectedAiOrEdited || item.isChatLocked || item.deleteProposed || item.aiEngine === 'LOCAL_FALLBACK' || tags.length > 0) {
         badgesRow = document.createElement('div');
         badgesRow.className = 'triage-item-forensics';
+        if (item.aiEngine === 'LOCAL_FALLBACK') {
+          const fbPill = document.createElement('span');
+          fbPill.className = 'ai-engine-pill is-fallback';
+          fbPill.textContent = 'AI: LOCAL_FALLBACK';
+          badgesRow.appendChild(fbPill);
+        }
         if (item.suspectedAiOrEdited) {
           const warnPill = document.createElement('span');
           warnPill.className = 'forensics-pill is-warning';
@@ -722,6 +728,22 @@
           dupBadge.hidden = false;
         } else {
           dupBadge.hidden = true;
+        }
+      }
+
+      const aiEnginePill = document.getElementById('cd-ai-engine-pill');
+      if (aiEnginePill) {
+        const engine = report.aiEngine || 'CLOUD_GEMINI';
+        if (engine === 'LOCAL_FALLBACK') {
+          aiEnginePill.textContent = 'AI Engine: LOCAL_FALLBACK';
+          aiEnginePill.className = 'ai-engine-pill is-fallback';
+          aiEnginePill.hidden = false;
+        } else if (engine === 'DEDUP_CACHE') {
+          aiEnginePill.textContent = 'AI Engine: DEDUP_CACHE';
+          aiEnginePill.className = 'ai-engine-pill is-cache';
+          aiEnginePill.hidden = false;
+        } else {
+          aiEnginePill.hidden = true;
         }
       }
 

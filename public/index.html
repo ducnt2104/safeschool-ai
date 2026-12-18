@@ -9,6 +9,12 @@
   <title>SafeSchool AI — Cổng Học sinh Ẩn danh | Lá chắn Số Học đường</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="shortcut icon" href="/favicon.svg">
+  <link rel="manifest" href="/manifest.json">
+  <meta name="theme-color" content="#0f766e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="SafeSchool">
+  <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
@@ -104,6 +110,10 @@
         <button type="button" role="tab" id="tab-handbook" class="tab-btn" aria-selected="false" aria-controls="panel-handbook" tabindex="-1">
           <i data-lucide="heart-pulse" aria-hidden="true"></i>
           <span>3. Trợ lý Sơ cứu 24/7 &amp; Cẩm nang</span>
+        </button>
+        <button type="button" role="tab" id="tab-calm-toolkit" class="tab-btn" aria-selected="false" aria-controls="panel-calm-toolkit" tabindex="-1">
+          <i data-lucide="sparkles" aria-hidden="true"></i>
+          <span>4. Góc Bình Tĩnh &amp; Tự Bảo Vệ</span>
         </button>
       </div>
 
@@ -724,6 +734,188 @@
           </div>
         </div>
       </div>
+
+      <!-- TAB 4: GÓC BÌNH TĨNH & TỰ BẢO VỆ (100% CỤC BỘ · 0 TOKEN AI · OFFLINE READY) -->
+      <div id="panel-calm-toolkit" class="tab-panel" role="tabpanel" aria-labelledby="tab-calm-toolkit" hidden>
+        <section class="calm-hero-banner card card-elevated dark:bg-[#1E293B] dark:border-[#334155]">
+          <div class="calm-hero-copy">
+            <span class="calm-zero-badge">
+              <i data-lucide="wifi-off" aria-hidden="true"></i>
+              <span>Chạy cục bộ 100% · 0 Token AI · Hoạt động cả khi mất mạng</span>
+            </span>
+            <h2>Góc Bình Tĩnh &amp; Tự Bảo Vệ Tức Thì</h2>
+            <p>
+              Khi vừa thấy tin nhắn công kích hoặc cảm thấy tim đập nhanh, hoảng loạn, bạn hãy dừng lại 60 giây tại đây. Mọi công cụ dưới đây chạy hoàn toàn trên thiết bị của bạn và không lưu dấu vết.
+            </p>
+          </div>
+          <div class="calm-hero-actions">
+            <button type="button" id="btn-calm-open-report" class="btn btn-primary btn-sm">
+              <i data-lucide="shield-plus" aria-hidden="true"></i>
+              <span>Gửi báo cáo ẩn danh</span>
+            </button>
+            <button type="button" id="btn-calm-open-tracker" class="btn btn-secondary btn-sm">
+              <i data-lucide="key-round" aria-hidden="true"></i>
+              <span>Tra cứu Token ID</span>
+            </button>
+          </div>
+        </section>
+
+        <div class="calm-toolkit-grid">
+          <!-- Công cụ 1: Bài tập hít thở 4-7-8 SVG 60FPS -->
+          <section class="card card-elevated calm-breathing-card dark:bg-[#1E293B] dark:border-[#334155]" aria-labelledby="calm-breathing-heading">
+            <div class="card-header">
+              <h3 id="calm-breathing-heading">
+                <i data-lucide="wind" aria-hidden="true"></i>
+                Bài tập Hít thở 4-7-8 Hạ Lo Âu (60FPS)
+              </h3>
+              <p>Hít vào 4 giây · Giữ hơi 7 giây · Thở ra chậm 8 giây để kích hoạt hệ thần kinh phó giao cảm.</p>
+            </div>
+
+            <div class="calm-breathing-stage">
+              <div class="calm-ring-wrap">
+                <svg class="calm-ring-svg" viewBox="0 0 180 180" aria-hidden="true">
+                  <circle class="calm-ring-bg" cx="90" cy="90" r="74"></circle>
+                  <circle id="calm-breathing-progress" class="calm-ring-fg" cx="90" cy="90" r="74" stroke-dasharray="465" stroke-dashoffset="465"></circle>
+                </svg>
+                <div id="calm-orb" class="calm-orb" aria-live="polite">
+                  <span id="calm-orb-seconds" class="calm-orb-seconds tabular-nums">4-7-8</span>
+                  <span id="calm-orb-phase" class="calm-orb-phase">Sẵn sàng</span>
+                </div>
+              </div>
+
+              <div class="calm-breathing-meta">
+                <p id="calm-breathing-instruction" class="calm-instruction" aria-live="polite">
+                  Ngồi thả lỏng hai vai, chạm chân xuống sàn và nhấn Bắt đầu để thở cùng nhịp tròn.
+                </p>
+                <div class="calm-stats-row">
+                  <span class="calm-cycle-pill">
+                    <i data-lucide="repeat" aria-hidden="true"></i>
+                    <span>Chu kỳ hoàn tất: <strong id="calm-cycle-count" class="tabular-nums">0</strong></span>
+                  </span>
+                  <span id="calm-step-badge" class="calm-step-pill">Nhịp: 4s · 7s · 8s</span>
+                </div>
+                <div class="calm-btn-row">
+                  <button type="button" id="btn-calm-breathing-toggle" class="btn btn-primary">
+                    <i data-lucide="play" aria-hidden="true"></i>
+                    <span id="calm-toggle-label">Bắt đầu hít thở 4-7-8</span>
+                  </button>
+                  <button type="button" id="btn-calm-breathing-reset" class="btn btn-secondary">
+                    <i data-lucide="rotate-ccw" aria-hidden="true"></i>
+                    <span>Đặt lại</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="calm-affirmations" aria-label="Lời nhắn trấn an">
+              <span>• Phản ứng sinh học của cơn hoảng sợ thường dịu xuống sau 60–90 giây thở chậm.</span>
+              <span>• Lỗi không nằm ở bạn — giữ bình tĩnh giúp bạn lưu đủ bằng chứng sạch.</span>
+            </div>
+          </section>
+
+          <!-- Cột phải: Cẩm nang 3 bước + Đường dây nóng 1 chạm -->
+          <div class="calm-side-column">
+            <section class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155]" aria-labelledby="calm-steps-heading">
+              <div class="card-header">
+                <h3 id="calm-steps-heading">
+                  <i data-lucide="shield-check" aria-hidden="true"></i>
+                  Cẩm nang 3 Bước Xử lý Bắt nạt Mạng tức thì
+                </h3>
+                <p>Thực hiện ngay trên điện thoại không cần kết nối AI.</p>
+              </div>
+
+              <div class="calm-accordion-list">
+                <details class="calm-accordion-item" open>
+                  <summary>
+                    <span class="calm-step-num">1</span>
+                    <span>Chụp màn hình lưu bằng chứng hợp lệ</span>
+                    <i data-lucide="chevron-down" aria-hidden="true"></i>
+                  </summary>
+                  <div class="calm-accordion-body">
+                    <ul>
+                      <li><strong>Chụp toàn màn hình gốc:</strong> Giữ rõ tên tài khoản, đường dẫn (URL), thời gian và toàn bộ nội dung đe dọa/bôi nhọ.</li>
+                      <li><strong>Không chỉnh sửa/cắt ghép:</strong> Ảnh chỉnh sửa hoặc xóa metadata sẽ bị hệ thống kiểm định gắn cờ giảm độ tin cậy bằng chứng.</li>
+                    </ul>
+                  </div>
+                </details>
+
+                <details class="calm-accordion-item">
+                  <summary>
+                    <span class="calm-step-num">2</span>
+                    <span>Chặn &amp; Báo cáo tài khoản độc hại (FB, Zalo, TikTok)</span>
+                    <i data-lucide="chevron-down" aria-hidden="true"></i>
+                  </summary>
+                  <div class="calm-accordion-body">
+                    <ul>
+                      <li><strong>Facebook / Messenger:</strong> Mở trang cá nhân → dấu <code>...</code> → <em>Chặn</em> &amp; <em>Báo cáo → Quấy rối / Bắt nạt</em>.</li>
+                      <li><strong>Zalo:</strong> Vào Cài đặt quyền riêng tư → tắt <em>Nhận tin nhắn từ người lạ</em> &amp; nhấn <em>Báo xấu</em> cuộc hội thoại.</li>
+                      <li><strong>TikTok:</strong> Quyền riêng tư → chuyển <em>Tài khoản riêng tư</em> + bật <em>Lọc bình luận</em> theo từ khóa gây tổn thương.</li>
+                    </ul>
+                  </div>
+                </details>
+
+                <details class="calm-accordion-item">
+                  <summary>
+                    <span class="calm-step-num">3</span>
+                    <span>Giới hạn quyền riêng tư &amp; Ngưng phản hồi khiêu khích</span>
+                    <i data-lucide="chevron-down" aria-hidden="true"></i>
+                  </summary>
+                  <div class="calm-accordion-body">
+                    <ul>
+                      <li><strong>Không đôi co:</strong> Kẻ bắt nạt thường cố tình kích động để cắt ghép câu trả lời của bạn làm ngược lại.</li>
+                      <li><strong>Nhờ người lớn đáng tin cậy:</strong> Gửi bằng chứng cho Tổ Tư vấn SafeSchool AI, GVCN, phụ huynh hoặc gọi ngay Tổng đài 111.</li>
+                    </ul>
+                  </div>
+                </details>
+              </div>
+            </section>
+
+            <section class="card card-elevated calm-hotline-card dark:bg-[#1E293B] dark:border-[#334155]" aria-labelledby="calm-hotline-heading">
+              <div class="card-header">
+                <h3 id="calm-hotline-heading">
+                  <i data-lucide="phone-call" aria-hidden="true"></i>
+                  Đường dây nóng Khẩn cấp 1 Chạm (24/7)
+                </h3>
+                <p>Chạm trực tiếp để gọi miễn phí hoặc kết nối Tổ Tư vấn Nhà trường.</p>
+              </div>
+
+              <div class="calm-hotline-actions">
+                <a href="tel:111" class="calm-sos-btn is-primary-sos">
+                  <span class="calm-sos-icon"><i data-lucide="phone-outgoing" aria-hidden="true"></i></span>
+                  <span class="calm-sos-text">
+                    <strong>Gọi ngay Tổng đài 111</strong>
+                    <small>Tổng đài Quốc gia Bảo vệ Trẻ em · Miễn phí 24/7</small>
+                  </span>
+                </a>
+
+                <a href="tel:113" class="calm-sos-btn is-emergency-sos">
+                  <span class="calm-sos-icon"><i data-lucide="siren" aria-hidden="true"></i></span>
+                  <span class="calm-sos-text">
+                    <strong>Cảnh sát Khẩn cấp 113</strong>
+                    <small>Khi bị đe dọa bạo lực trực tiếp hoặc tống tiền nghiêm trọng</small>
+                  </span>
+                </a>
+
+                <a href="tel:0963061414" class="calm-sos-btn is-support-sos">
+                  <span class="calm-sos-icon"><i data-lucide="heart-handshake" aria-hidden="true"></i></span>
+                  <span class="calm-sos-text">
+                    <strong>Đường dây Tâm lý Ngày Mai · 0963 061 414</strong>
+                    <small>Hỗ trợ lắng nghe khủng hoảng tâm lý học đường</small>
+                  </span>
+                </a>
+              </div>
+
+              <div class="calm-school-card">
+                <i data-lucide="school" aria-hidden="true"></i>
+                <div>
+                  <strong>Tổ Tư vấn Tâm lý · Trường THPT Tôn Đức Thắng</strong>
+                  <p>Hỗ trợ trực tiếp &amp; ẩn danh tại phòng Tư vấn Tâm lý (xã Tà Lài, Đồng Nai) hoặc qua Mã Token ID.</p>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
     </div>
   </main>
 
@@ -751,7 +943,11 @@
     </button>
     <button type="button" class="mobile-nav-btn" data-tab="handbook">
       <i data-lucide="heart-pulse" aria-hidden="true"></i>
-      <span>Sơ cứu AI</span>
+      <span>Trợ lý AI</span>
+    </button>
+    <button type="button" class="mobile-nav-btn" data-tab="calm-toolkit">
+      <i data-lucide="sparkles" aria-hidden="true"></i>
+      <span>Bình tĩnh</span>
     </button>
     <a href="tel:111" class="mobile-nav-btn is-sos" aria-label="Gọi khẩn cấp Tổng đài 111">
       <i data-lucide="phone-call" aria-hidden="true"></i>

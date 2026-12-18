@@ -60,7 +60,13 @@ const {
   findDuplicateImage,
   findDuplicateContent,
 } = require('./src/services/dedup');
-const { buildFallbackAnalysis, buildInstantChatFirstAid } = require('./src/services/firstAidEngine');
+const {
+  detectHeuristicRiskLevel,
+  applySafetyFloor,
+  buildFallbackAnalysis,
+  buildInstantChatFirstAid,
+} = require('./src/services/firstAidEngine');
+const { createAlertDispatcher } = require('./src/services/alertDispatcher');
 const {
   JWT_EXPIRES_SECONDS,
   resolveJwtSecret,
@@ -453,6 +459,27 @@ function createApp(options = {}) {
       enabled: options.ocrEnabled,
     });
 
+  const alertDispatcher = options.alertDispatcher || createAlertDispatcher();
+  const pendingBackgroundTasks = new Set();
+
+  function enqueueBackgroundTask(taskFn) {
+    let promise;
+    promise = Promise.resolve()
+      .then(() => taskFn())
+      .catch(() => {})
+      .finally(() => {
+        pendingBackgroundTasks.delete(promise);
+      });
+    pendingBackgroundTasks.add(promise);
+    return promise;
+  }
+
+  async function drainBackgroundTasks() {
+    while (pendingBackgroundTasks.size > 0) {
+      await Promise.allSettled(Array.from(pendingBackgroundTasks));
+    }
+  }
+
   const hasCustomAiRunner = Boolean(options.aiRunner);
   const aiRunner =
     options.aiRunner ||
@@ -497,6 +524,12 @@ function createApp(options = {}) {
     };
   }
 
+  function resolveTargetImageFormat(mimeType) {
+    if (mimeType === 'image/png') return 'png';
+    if (mimeType === 'image/webp') return 'webp';
+    return 'jpeg';
+  }
+
   async function inspectUploadedImage(buffer, maxBytes) {
     const inspection = await nativeCore.inspectAndHashImage(buffer, { maxBytes });
     if (!inspection || !inspection.valid) {
@@ -525,6 +558,72 @@ function createApp(options = {}) {
       ok: true,
       inspection,
       forensics: buildForensicsSummary(inspection),
+    };
+  }
+
+  async function inspectAndPrepareUpload(parsedImage, maxBytes) {
+    if (!parsedImage || !Buffer.isBuffer(parsedImage.buffer)) {
+      return inspectUploadedImage(Buffer.alloc(0), maxBytes);
+    }
+    const targetFormat = resolveTargetImageFormat(parsedImage.mimeType);
+    const singlePass =
+      typeof nativeCore.processImageSinglePass === 'function'
+        ? await nativeCore.processImageSinglePass(parsedImage.buffer, {
+            maxBytes,
+            targetFormat,
+            includeOcrPrep: Boolean(ocrService?.enabled),
+            includeStrip: true,
+          })
+        : null;
+
+    if (!singlePass || !singlePass.inspection) {
+      return inspectUploadedImage(parsedImage.buffer, maxBytes);
+    }
+
+    const inspection = singlePass.inspection;
+    if (!inspection.valid) {
+      localGuard.recordBlocked?.('blockedImageGate');
+      return {
+        ok: false,
+        status: 400,
+        code: inspection.rejectCode || 'INVALID_IMAGE',
+        error:
+          inspection.rejectMessage ||
+          'File ảnh không hợp lệ hoặc bị đổi đuôi giả mạo. Chỉ chấp nhận ảnh chụp màn hình PNG, JPG hoặc WebP thật.',
+      };
+    }
+    if (inspection.qualityPassed === false) {
+      localGuard.recordBlocked?.('blockedImageGate');
+      return {
+        ok: false,
+        status: 400,
+        code: inspection.qualityCode || 'IMAGE_LOW_QUALITY',
+        error:
+          inspection.qualityMessage ||
+          'Ảnh bị mờ/lỗi hoặc không đủ độ rõ, vui lòng chụp rõ màn hình hơn để hệ thống hỗ trợ chính xác.',
+      };
+    }
+
+    const ocrPreprocessed =
+      Buffer.isBuffer(singlePass.ocrBuffer) && singlePass.ocrBuffer.length > 0
+        ? {
+            buffer: singlePass.ocrBuffer,
+            darkModeInverted: Boolean(singlePass.darkModeInverted),
+            originalWidth: Number(singlePass.originalWidth || inspection.width || 0),
+            processedWidth: Number(singlePass.processedWidth || inspection.width || 0),
+            engine: singlePass.engine || inspection.engine || 'rust-single-pass',
+          }
+        : null;
+
+    return {
+      ok: true,
+      inspection,
+      forensics: buildForensicsSummary(inspection),
+      strippedBuffer:
+        Buffer.isBuffer(singlePass.strippedBuffer) && singlePass.strippedBuffer.length > 0
+          ? singlePass.strippedBuffer
+          : null,
+      ocrPreprocessed,
     };
   }
 
@@ -673,6 +772,7 @@ function createApp(options = {}) {
     studentNote = '',
     parsedImage = null,
     imageInspection = null,
+    ocrPreprocessed = null,
     allowFallback = true,
     onStage = null,
     onPartial = null,
@@ -781,6 +881,7 @@ function createApp(options = {}) {
               blockedByFirewall: false,
               isOffTopic: false,
               suspectedInjection: false,
+              aiEngine: 'DEDUP_CACHE',
               modelUsed: 'dedup-cache',
             };
           }
@@ -792,12 +893,15 @@ function createApp(options = {}) {
           onStage('ocr', 'Local OCR đang trích xuất văn bản tiếng Việt & Anh từ ảnh...', 38);
         }
         try {
-          const ocrRes = await ocrService.extractText(parsedImage.buffer);
+          const ocrRes = await ocrService.extractText(parsedImage.buffer, {
+            preprocessed: ocrPreprocessed,
+          });
           ocrText = sanitizeXssText(ocrRes.text || '').trim();
           ocrMeta = {
             confidence: ocrRes.confidence || 0,
             durationMs: ocrRes.durationMs || 0,
             darkModeInverted: Boolean(ocrRes.darkModeInverted),
+            engine: ocrRes.engine || null,
             fromCache: false,
           };
         } catch {
@@ -833,11 +937,13 @@ function createApp(options = {}) {
         blockedByFirewall: true,
         isOffTopic: true,
         suspectedInjection: true,
+        aiEngine: 'LAYER1_GUARD',
         modelUsed: 'prompt-defense-layer1',
       };
     }
 
     const combinedText = [cleanText, cleanNote, ocrText].filter(Boolean).join('\n').trim();
+    const localTriage = detectHeuristicRiskLevel(`${aiInputText}\n${ocrText}`);
     const contentHash = computeContentHash(combinedText, tokenPepper);
     const contentTokens = tokenizeText(combinedText, { pepper: tokenPepper });
 
@@ -882,10 +988,10 @@ function createApp(options = {}) {
         blockedByFirewall: false,
         isOffTopic: false,
         suspectedInjection: false,
+        aiEngine: 'DEDUP_CACHE',
         modelUsed: 'dedup-cache',
       };
     }
-
     let simMatchedReport = null;
     let simMatchedReason = null;
     let simMatchedSimilarity = 0;
@@ -972,6 +1078,7 @@ function createApp(options = {}) {
         blockedByFirewall: false,
         isOffTopic: false,
         suspectedInjection: false,
+        aiEngine: 'DEDUP_CACHE',
         modelUsed: 'dedup-cache',
       };
     }
@@ -983,8 +1090,12 @@ function createApp(options = {}) {
         onStage('cache_hit', 'Tìm thấy kết quả tức thì từ bộ nhớ đệm SHA-256...', 96);
       }
       const guardedHit = guardAiAnalysisOutput(lruHit.analysis);
+      const isHitFlagged = Boolean(guardedHit.is_off_topic || guardedHit.suspected_injection);
+      const safeHitAnalysis = isHitFlagged
+        ? guardedHit
+        : applySafetyFloor(guardedHit, localTriage);
       return {
-        analysis: guardedHit,
+        analysis: safeHitAnalysis,
         ocrText,
         ocrMeta,
         imageHash,
@@ -999,9 +1110,10 @@ function createApp(options = {}) {
         similarityScore: 0,
         cached: true,
         usedFallback: false,
-        blockedByFirewall: Boolean(guardedHit.is_off_topic || guardedHit.suspected_injection),
-        isOffTopic: Boolean(guardedHit.is_off_topic),
-        suspectedInjection: Boolean(guardedHit.suspected_injection),
+        blockedByFirewall: isHitFlagged,
+        isOffTopic: Boolean(safeHitAnalysis.is_off_topic),
+        suspectedInjection: Boolean(safeHitAnalysis.suspected_injection),
+        aiEngine: isHitFlagged ? 'LAYER1_GUARD' : 'CLOUD_GEMINI',
         modelUsed: lruHit.modelUsed,
       };
     }
@@ -1015,7 +1127,7 @@ function createApp(options = {}) {
         throw err;
       }
       const fallbackAnalysis = guardAiAnalysisOutput(
-        buildFallbackAnalysis({ text: aiInputText, ocrText })
+        buildFallbackAnalysis({ text: aiInputText, ocrText, localTriage })
       );
       return {
         analysis: fallbackAnalysis,
@@ -1036,6 +1148,8 @@ function createApp(options = {}) {
         blockedByFirewall: false,
         isOffTopic: false,
         suspectedInjection: false,
+        aiEngine: 'LOCAL_FALLBACK',
+        localTriage,
         modelUsed: 'local-firstaid-fallback',
       };
     }
@@ -1067,8 +1181,9 @@ function createApp(options = {}) {
       }
 
       const modelUsed = rawAnalysis?.__modelUsed || geminiModel;
-      const analysis = guardAiAnalysisOutput(rawAnalysis);
-      const isFlagged = Boolean(analysis.is_off_topic || analysis.suspected_injection);
+      const rawGuarded = guardAiAnalysisOutput(rawAnalysis);
+      const isFlagged = Boolean(rawGuarded.is_off_topic || rawGuarded.suspected_injection);
+      const analysis = isFlagged ? rawGuarded : applySafetyFloor(rawGuarded, localTriage);
       if (isFlagged) {
         localGuard.recordBlocked?.('blockedPromptInjection');
       } else {
@@ -1094,6 +1209,8 @@ function createApp(options = {}) {
         blockedByFirewall: isFlagged,
         isOffTopic: Boolean(analysis.is_off_topic),
         suspectedInjection: Boolean(analysis.suspected_injection),
+        aiEngine: isFlagged ? 'LAYER1_GUARD' : 'CLOUD_GEMINI',
+        localTriage,
         modelUsed,
       };
     } catch (error) {
@@ -1101,7 +1218,7 @@ function createApp(options = {}) {
         throw error;
       }
       const fallbackAnalysis = guardAiAnalysisOutput(
-        buildFallbackAnalysis({ text: aiInputText, ocrText })
+        buildFallbackAnalysis({ text: aiInputText, ocrText, localTriage })
       );
       return {
         analysis: fallbackAnalysis,
@@ -1122,6 +1239,8 @@ function createApp(options = {}) {
         blockedByFirewall: false,
         isOffTopic: false,
         suspectedInjection: false,
+        aiEngine: 'LOCAL_FALLBACK',
+        localTriage,
         modelUsed: 'local-firstaid-fallback',
       };
     }
@@ -1228,6 +1347,17 @@ function createApp(options = {}) {
     next();
   });
 
+  // Endpoint keep-alive siêu nhẹ (< 5ms, 0 DB, 0 AI) chống ngủ đông Render
+  app.get('/healthz', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      status: 'ok',
+      uptime: Math.floor(process.uptime()),
+      nativeCore: Boolean(nativeCore.isNativeLoaded?.()),
+      ocrReady: Boolean(ocrService?.isReady?.() ?? ocrService?.enabled),
+    });
+  });
+
   app.get('/vendor/chart.umd.min.js', (_req, res) => {
     res.sendFile(path.join(__dirname, 'node_modules', 'chart.js', 'dist', 'chart.umd.min.js'));
   });
@@ -1237,8 +1367,13 @@ function createApp(options = {}) {
 
   app.use(
     express.static(path.join(__dirname, 'public'), {
-      setHeaders: (res) => {
-        res.setHeader('Cache-Control', 'no-cache');
+      setHeaders: (res, filePath) => {
+        if (String(filePath || '').endsWith('sw.js')) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          res.setHeader('Service-Worker-Allowed', '/');
+        } else {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
       },
     })
   );
@@ -1365,6 +1500,8 @@ function createApp(options = {}) {
     let parsedImage = null;
     let imageInspection = null;
     let forensics = { ...EMPTY_FORENSICS };
+    let strippedBuffer = null;
+    let ocrPreprocessed = null;
     if (rawImage) {
       try {
         parsedImage = parseImageDataUrl(rawImage, MAX_IMAGE_BYTES);
@@ -1375,7 +1512,7 @@ function createApp(options = {}) {
           error: err.message,
         };
       }
-      const imgCheck = await inspectUploadedImage(parsedImage.buffer, MAX_IMAGE_BYTES);
+      const imgCheck = await inspectAndPrepareUpload(parsedImage, MAX_IMAGE_BYTES);
       if (!imgCheck.ok) {
         return {
           status: imgCheck.status,
@@ -1385,9 +1522,20 @@ function createApp(options = {}) {
       }
       imageInspection = imgCheck.inspection;
       forensics = imgCheck.forensics;
+      strippedBuffer = imgCheck.strippedBuffer || null;
+      ocrPreprocessed = imgCheck.ocrPreprocessed || null;
     }
 
-    return { ok: true, text, parsedImage, imageInspection, forensics, layer1Blocked: false };
+    return {
+      ok: true,
+      text,
+      parsedImage,
+      imageInspection,
+      forensics,
+      strippedBuffer,
+      ocrPreprocessed,
+      layer1Blocked: false,
+    };
   }
 
   app.post('/api/analyze', async (req, res) => {
@@ -1406,6 +1554,7 @@ function createApp(options = {}) {
         suspected_injection: true,
         blocked_by_firewall: true,
         latencyMs: Date.now() - startedAt,
+        aiEngine: 'LAYER1_GUARD',
         modelUsed: 'prompt-defense-layer1',
         ocrText: '',
         ocrMeta: { confidence: 0, durationMs: 0, darkModeInverted: false, fromCache: false },
@@ -1425,6 +1574,7 @@ function createApp(options = {}) {
         text: checked.text,
         parsedImage: checked.parsedImage,
         imageInspection: checked.imageInspection,
+        ocrPreprocessed: checked.ocrPreprocessed,
         allowFallback: false,
       });
 
@@ -1436,6 +1586,7 @@ function createApp(options = {}) {
         suspected_injection: Boolean(result.suspectedInjection),
         blocked_by_firewall: Boolean(result.blockedByFirewall),
         latencyMs: Date.now() - startedAt,
+        aiEngine: result.aiEngine || 'CLOUD_GEMINI',
         modelUsed: result.modelUsed,
         ocrText: result.ocrText,
         ocrMeta: result.ocrMeta,
@@ -1514,6 +1665,7 @@ function createApp(options = {}) {
         text: checked.text,
         parsedImage: checked.parsedImage,
         imageInspection: checked.imageInspection,
+        ocrPreprocessed: checked.ocrPreprocessed,
         allowFallback: false,
         signal: abortController.signal,
         onStage: (step, label, percent) => {
@@ -1549,6 +1701,7 @@ function createApp(options = {}) {
         suspected_injection: Boolean(result.suspectedInjection),
         blocked_by_firewall: Boolean(result.blockedByFirewall),
         latencyMs: elapsed(),
+        aiEngine: result.aiEngine || 'CLOUD_GEMINI',
         modelUsed: result.modelUsed,
         ocrText: result.ocrText,
         ocrMeta: result.ocrMeta,
@@ -1579,7 +1732,11 @@ function createApp(options = {}) {
    * Luồng 1 bước trọn vẹn cho Học sinh:
    * Nhập nội dung / ảnh -> Magic Bytes & Forensics -> OCR + Layer 1 Firewall + Lọc trùng + Cloud AI -> Lưu MongoDB + Cấp Token ID + Real-time Alert nếu Mức 3.
    */
-  async function stripEvidenceImageMetadata(parsedImage, fallbackDataUrl = '') {
+  async function stripEvidenceImageMetadata(
+    parsedImage,
+    fallbackDataUrl = '',
+    preStrippedBuffer = null
+  ) {
     const src =
       parsedImage && Buffer.isBuffer(parsedImage.buffer) && parsedImage.buffer.length > 0
         ? parsedImage
@@ -1587,11 +1744,13 @@ function createApp(options = {}) {
           ? parseImageDataUrl(fallbackDataUrl)
           : null;
     if (!src) return null;
-    const targetFmt =
-      src.mimeType === 'image/png' ? 'png' : src.mimeType === 'image/webp' ? 'webp' : 'jpeg';
-    const strippedBuf = await nativeCore.stripImageMetadata(src.buffer, targetFmt);
+    const targetFmt = resolveTargetImageFormat(src.mimeType);
     const outMime =
       targetFmt === 'png' ? 'image/png' : targetFmt === 'webp' ? 'image/webp' : 'image/jpeg';
+    const strippedBuf =
+      Buffer.isBuffer(preStrippedBuffer) && preStrippedBuffer.length > 0
+        ? preStrippedBuffer
+        : await nativeCore.stripImageMetadata(src.buffer, targetFmt);
     return `data:${outMime};base64,${strippedBuf.toString('base64')}`;
   }
 
@@ -1609,10 +1768,15 @@ function createApp(options = {}) {
     studentNote,
     parsedImage,
     evidenceImage,
+    strippedBuffer = null,
     pin,
     pipelineResult,
   }) {
-    const cleanEvidenceImage = await stripEvidenceImageMetadata(parsedImage, evidenceImage);
+    const cleanEvidenceImage = await stripEvidenceImageMetadata(
+      parsedImage,
+      evidenceImage,
+      strippedBuffer
+    );
     const tokenId = generateCryptographicToken();
     const tokenHash = computeTokenHash(tokenId, tokenPepper);
     const pinHash = pin ? await hashPin(pin) : null;
@@ -1640,6 +1804,9 @@ function createApp(options = {}) {
       riskLevel: pipelineResult.analysis.risk_level,
       category: pipelineResult.analysis.category,
       confidenceScore: pipelineResult.analysis.confidence_score,
+      aiEngine:
+        pipelineResult.aiEngine ||
+        (pipelineResult.usedFallback ? 'LOCAL_FALLBACK' : 'CLOUD_GEMINI'),
       evidenceExcerpt: pipelineResult.analysis.evidence_excerpt,
       detectedSignals: pipelineResult.analysis.detected_signals,
       legalPsychImpact: pipelineResult.analysis.legal_psych_impact,
@@ -1655,8 +1822,15 @@ function createApp(options = {}) {
         excerpt: report.evidenceExcerpt,
         authenticityScore: report.authenticityScore,
         suspectedAiOrEdited: report.suspectedAiOrEdited,
+        aiEngine: report.aiEngine,
         createdAt: report.createdAt,
       });
+      enqueueBackgroundTask(() =>
+        alertDispatcher.dispatchLevel3Alert({
+          caseCode: report.caseCode,
+          createdAt: report.createdAt,
+        })
+      );
     } else {
       broadcastCounselorEvent('new_report', {
         caseCode: report.caseCode,
@@ -1664,6 +1838,7 @@ function createApp(options = {}) {
         category: report.category,
         authenticityScore: report.authenticityScore,
         suspectedAiOrEdited: report.suspectedAiOrEdited,
+        aiEngine: report.aiEngine,
         createdAt: report.createdAt,
       });
     }
@@ -1764,6 +1939,8 @@ function createApp(options = {}) {
     let parsedImage = null;
     let imageInspection = null;
     let forensics = { ...EMPTY_FORENSICS };
+    let strippedBuffer = null;
+    let ocrPreprocessed = null;
     if (imageDataUrl) {
       try {
         parsedImage = parseImageDataUrl(imageDataUrl, MAX_STORED_IMAGE_BYTES);
@@ -1774,7 +1951,7 @@ function createApp(options = {}) {
           error: err.message,
         };
       }
-      const imgCheck = await inspectUploadedImage(parsedImage.buffer, MAX_STORED_IMAGE_BYTES);
+      const imgCheck = await inspectAndPrepareUpload(parsedImage, MAX_STORED_IMAGE_BYTES);
       if (!imgCheck.ok) {
         return {
           status: imgCheck.status,
@@ -1784,6 +1961,8 @@ function createApp(options = {}) {
       }
       imageInspection = imgCheck.inspection;
       forensics = imgCheck.forensics;
+      strippedBuffer = imgCheck.strippedBuffer || null;
+      ocrPreprocessed = imgCheck.ocrPreprocessed || null;
     }
 
     return {
@@ -1795,6 +1974,8 @@ function createApp(options = {}) {
       parsedImage,
       imageInspection,
       forensics,
+      strippedBuffer,
+      ocrPreprocessed,
     };
   }
 
@@ -1823,6 +2004,7 @@ function createApp(options = {}) {
         studentNote: checked.cleanNote,
         parsedImage: checked.parsedImage,
         imageInspection: checked.imageInspection,
+        ocrPreprocessed: checked.ocrPreprocessed,
         allowFallback: true,
       });
 
@@ -1844,6 +2026,7 @@ function createApp(options = {}) {
         textContent: checked.cleanText,
         studentNote: checked.cleanNote,
         parsedImage: checked.parsedImage,
+        strippedBuffer: checked.strippedBuffer,
         pin: checked.pin,
         pipelineResult,
       });
@@ -1853,6 +2036,9 @@ function createApp(options = {}) {
         latencyMs: Date.now() - startedAt,
         cached: pipelineResult.cached,
         usedFallback: pipelineResult.usedFallback,
+        aiEngine:
+          pipelineResult.aiEngine ||
+          (pipelineResult.usedFallback ? 'LOCAL_FALLBACK' : 'CLOUD_GEMINI'),
         modelUsed: pipelineResult.modelUsed,
         ocrText: pipelineResult.ocrText,
         ocrMeta: pipelineResult.ocrMeta,
@@ -1909,6 +2095,7 @@ function createApp(options = {}) {
         studentNote: checked.cleanNote,
         parsedImage: checked.parsedImage,
         imageInspection: checked.imageInspection,
+        ocrPreprocessed: checked.ocrPreprocessed,
         allowFallback: true,
         signal: abortController.signal,
         onStage: (step, label, percent) => {
@@ -1950,6 +2137,7 @@ function createApp(options = {}) {
         textContent: checked.cleanText,
         studentNote: checked.cleanNote,
         parsedImage: checked.parsedImage,
+        strippedBuffer: checked.strippedBuffer,
         pin: checked.pin,
         pipelineResult,
       });
@@ -1965,6 +2153,9 @@ function createApp(options = {}) {
         latencyMs: elapsed(),
         cached: pipelineResult.cached,
         usedFallback: pipelineResult.usedFallback,
+        aiEngine:
+          pipelineResult.aiEngine ||
+          (pipelineResult.usedFallback ? 'LOCAL_FALLBACK' : 'CLOUD_GEMINI'),
         modelUsed: pipelineResult.modelUsed,
         ocrText: pipelineResult.ocrText,
         ocrMeta: pipelineResult.ocrMeta,
@@ -2059,6 +2250,7 @@ function createApp(options = {}) {
     let parsedImage = null;
     let imageInspection = null;
     let forensics = { ...EMPTY_FORENSICS };
+    let strippedBuffer = null;
     if (evidence_image) {
       try {
         parsedImage = parseImageDataUrl(evidence_image, MAX_STORED_IMAGE_BYTES);
@@ -2069,7 +2261,7 @@ function createApp(options = {}) {
           error: err.message,
         });
       }
-      const imgCheck = await inspectUploadedImage(parsedImage.buffer, MAX_STORED_IMAGE_BYTES);
+      const imgCheck = await inspectAndPrepareUpload(parsedImage, MAX_STORED_IMAGE_BYTES);
       if (!imgCheck.ok) {
         return res.status(imgCheck.status).json({
           ok: false,
@@ -2079,6 +2271,7 @@ function createApp(options = {}) {
       }
       imageInspection = imgCheck.inspection;
       forensics = imgCheck.forensics;
+      strippedBuffer = imgCheck.strippedBuffer || null;
     }
 
     try {
@@ -2095,7 +2288,8 @@ function createApp(options = {}) {
       const combined = [cleanReported, cleanNote, cleanOcr].filter(Boolean).join('\n').trim();
       const contentHash = computeContentHash(combined, tokenPepper);
       const contentTokens = tokenizeText(combined, { pepper: tokenPepper });
-      const guardedAnalysis = guardAiAnalysisOutput({
+      const ticketLocalTriage = detectHeuristicRiskLevel(combined);
+      const rawGuardedTicket = guardAiAnalysisOutput({
         ...analysis,
         evidence_excerpt: sanitizeXssText(analysis.evidence_excerpt || ''),
         detected_signals: sanitizeXssText(analysis.detected_signals || ''),
@@ -2105,12 +2299,14 @@ function createApp(options = {}) {
           ? analysis.actionable_steps.map((s) => sanitizeXssText(s))
           : [],
       });
+      const guardedAnalysis = applySafetyFloor(rawGuardedTicket, ticketLocalTriage);
 
       const { report, tokenId } = await persistReportAndBroadcast({
         gradeLevel: grade_level,
         textContent: cleanReported,
         studentNote: cleanNote,
         parsedImage,
+        strippedBuffer,
         pin: pin || null,
         pipelineResult: {
           ocrText: cleanOcr,
@@ -2123,6 +2319,7 @@ function createApp(options = {}) {
           isDuplicate: false,
           duplicateOfCaseCode: null,
           duplicateReason: null,
+          aiEngine: 'CLOUD_GEMINI',
           analysis: guardedAnalysis,
         },
       });
@@ -3748,6 +3945,28 @@ function createApp(options = {}) {
           riskLevel: updated.riskLevel,
           urgentAlert: updated.urgentAlert,
         });
+        const lastRiskChange =
+          Array.isArray(updated.riskHistory) && updated.riskHistory.length > 0
+            ? updated.riskHistory[updated.riskHistory.length - 1]
+            : null;
+        if (Number(updated.riskLevel) === 3 && Number(lastRiskChange?.fromLevel || 0) < 3) {
+          broadcastCounselorEvent('urgent_report', {
+            caseCode: updated.caseCode,
+            riskLevel: updated.riskLevel,
+            category: updated.category,
+            excerpt: updated.evidenceExcerpt,
+            authenticityScore: updated.authenticityScore,
+            suspectedAiOrEdited: updated.suspectedAiOrEdited,
+            aiEngine: updated.aiEngine,
+            createdAt: updated.updatedAt || updated.createdAt,
+          });
+          enqueueBackgroundTask(() =>
+            alertDispatcher.dispatchLevel3Alert({
+              caseCode: updated.caseCode,
+              createdAt: updated.updatedAt || updated.createdAt || new Date(),
+            })
+          );
+        }
         return res.json({ ok: true, report: updated, ticket: updated });
       } catch (err) {
         return next(err);
@@ -4626,7 +4845,17 @@ function createApp(options = {}) {
     });
   });
 
-  return { app, db, ocrService, apiKeyPool, localGuard, lookupLimiter, analyzeCache };
+  return {
+    app,
+    db,
+    ocrService,
+    apiKeyPool,
+    localGuard,
+    lookupLimiter,
+    analyzeCache,
+    alertDispatcher,
+    drainBackgroundTasks,
+  };
 }
 
 async function startServer() {
@@ -4648,12 +4877,14 @@ async function startServer() {
 
   const rawKeys = process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || '';
   const keyCount = parseGeminiApiKeys(rawKeys).length;
-  const { app, ocrService, localGuard, lookupLimiter, analyzeCache } = createApp({ db });
+  const { app, ocrService, localGuard, lookupLimiter, analyzeCache, drainBackgroundTasks } =
+    createApp({ db });
 
   const server = app.listen(PORT, () => {
     console.log(
       `SafeSchool AI đang chạy tại http://localhost:${PORT} | DB: MongoDB | Model: ${resolveDefaultModel()} | API Keys Pool: ${keyCount}`
     );
+    ocrService?.warmUp?.().catch(() => {});
   });
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
@@ -4664,6 +4895,7 @@ async function startServer() {
       localGuard?.destroy?.();
       lookupLimiter?.destroy?.();
       analyzeCache?.destroy?.();
+      await drainBackgroundTasks?.();
       await ocrService.terminate();
       await db.close();
       process.exit(0);
