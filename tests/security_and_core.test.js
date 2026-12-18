@@ -336,7 +336,14 @@ test('Group 1 (Happy Path): Real Rust native .node active, Quality Gate passes c
   });
   assert.equal(reportL2.status, 201);
   assert.equal(reportL2.data.ok, true);
-  assert.match(reportL2.data.report.tokenId, /^SH-[A-Z0-9]{8}$/);
+  assert.match(
+    reportL2.data.report.tokenId,
+    /^SS-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}(-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}){4}$/
+  );
+  assert.match(
+    reportL2.data.report.caseCode,
+    /^CASE-\d{4}-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4,8}$/
+  );
   assert.equal(reportL2.data.report.riskLevel, 2);
   assert.equal(reportL2.data.report.urgentAlert, false);
   assert.ok(reportL2.data.report.authenticityScore >= 65);
@@ -370,9 +377,11 @@ test('Group 1 (Happy Path): Real Rust native .node active, Quality Gate passes c
 
   // 2-way anonymous chat: student -> AI & counselor -> student lookup
   const tokenId = reportL2.data.report.tokenId;
-  const studentFollowUp = await ctx.request(`/api/reports/${tokenId}/messages`, {
+  const caseCode = reportL2.data.report.caseCode;
+  const studentFollowUp = await ctx.request('/api/student/messages', {
     method: 'POST',
     body: {
+      tokenId,
       content: 'Em vừa chụp thêm tin nhắn mới trong nhóm chat lớp ạ.',
       askAi: true,
     },
@@ -388,7 +397,7 @@ test('Group 1 (Happy Path): Real Rust native .node active, Quality Gate passes c
   assert.equal(loginRes.status, 200);
   const adminHeaders = { authorization: `Bearer ${loginRes.data.token}` };
 
-  const counselorReply = await ctx.request(`/api/counselor/reports/${tokenId}/messages`, {
+  const counselorReply = await ctx.request(`/api/counselor/reports/${caseCode}/messages`, {
     method: 'POST',
     headers: adminHeaders,
     body: { content: 'Thầy đã tiếp nhận hồ sơ của em, em giữ nguyên bằng chứng nhé.' },
@@ -396,7 +405,10 @@ test('Group 1 (Happy Path): Real Rust native .node active, Quality Gate passes c
   assert.equal(counselorReply.status, 201);
   assert.equal(counselorReply.data.status, 'in_progress');
 
-  const lookupRes = await ctx.request(`/api/reports/${tokenId}`);
+  const lookupRes = await ctx.request('/api/student/lookup', {
+    method: 'POST',
+    body: { tokenId },
+  });
   assert.equal(lookupRes.status, 200);
   const roles = new Set(lookupRes.data.messages.map((m) => m.senderRole));
   assert.ok(roles.has('STUDENT') && roles.has('AI') && roles.has('COUNSELOR'));
@@ -528,20 +540,22 @@ test('Group 2 (Edge Cases): Spoofed magic bytes, decompression bomb, blurry/blac
     body: { username: 'admin', password: 'AdminPass@2026' },
   });
   const adminHeaders = { authorization: `Bearer ${loginRes.data.token}` };
-  const aiToken = aiMetaRes.data.report.tokenId;
+  const aiCaseCode = aiMetaRes.data.report.caseCode;
 
-  const counselorDetail = await ctx.request(`/api/counselor/reports/${aiToken}`, {
+  const counselorDetail = await ctx.request(`/api/counselor/reports/${aiCaseCode}`, {
     headers: adminHeaders,
   });
   assert.equal(counselorDetail.status, 200);
+  assert.equal(counselorDetail.data.report.tokenId, undefined);
   assert.equal(counselorDetail.data.report.suspectedAiOrEdited, true);
   assert.ok(counselorDetail.data.report.authenticityScore < 65);
   assert.ok(counselorDetail.data.report.forensicsReasons.length > 0);
 
   const counselorDash = await ctx.request('/api/counselor/dashboard', { headers: adminHeaders });
   assert.equal(counselorDash.status, 200);
-  const dashRow = counselorDash.data.reports.find((r) => r.tokenId === aiToken);
+  const dashRow = counselorDash.data.reports.find((r) => r.caseCode === aiCaseCode);
   assert.ok(dashRow);
+  assert.equal(dashRow.tokenId, undefined);
   assert.equal(dashRow.suspectedAiOrEdited, true);
   assert.ok(dashRow.authenticityScore < 65);
 
@@ -585,7 +599,8 @@ test('Group 2 (Edge Cases): Spoofed magic bytes, decompression bomb, blurry/blac
     ['IMAGE_SIMILAR', 'TEXT_EXACT', 'TEXT_SIMILAR'].includes(croppedShotRes.data.deduplication.reason),
     `Expected IMAGE_SIMILAR or TEXT_EXACT/TEXT_SIMILAR, got ${croppedShotRes.data.deduplication.reason}`
   );
-  assert.equal(croppedShotRes.data.deduplication.duplicateOfTokenId, origShotRes.data.report.tokenId);
+  assert.equal(croppedShotRes.data.deduplication.duplicateOfCaseCode, origShotRes.data.report.caseCode);
+  assert.equal(croppedShotRes.data.deduplication.duplicateOfTokenId, undefined);
   assert.equal(ctx.capturedCalls.analyze.length, 2); // 0 AI calls on repeat!
 
   // 7. Gibberish keyboard mashing, repeated chars, emoji-only, too short, scam link -> blocked locally, 0 AI calls

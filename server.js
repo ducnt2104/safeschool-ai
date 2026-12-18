@@ -11,16 +11,35 @@ const compression = require('compression');
 const cookieParser = require('cookie-parser');
 const { z } = require('zod');
 
-const { connectMongoDatabase } = require('./database');
-const { TOKEN_ID_REGEX, ALLOWED_STATUSES, ALLOWED_RISK_LEVELS, ALLOWED_USER_ROLES } = require('./src/db/models');
+const { connectMongoDatabase, sanitizeReportForStudent } = require('./database');
+const {
+  TOKEN_ID_REGEX,
+  CASE_CODE_REGEX,
+  ALLOWED_STATUSES,
+  ALLOWED_RISK_LEVELS,
+  ALLOWED_USER_ROLES,
+} = require('./src/db/models');
 const { createApiKeyPool, parseGeminiApiKeys } = require('./src/services/apiKeyPool');
 const { createOcrService } = require('./src/services/ocr');
 const nativeCore = require('./src/services/nativeCore');
 const { createLruTtlCache } = require('./src/services/lruCache');
 const {
+  PIN_REGEX,
+  canonicalizeToken,
+  generateCryptographicToken,
+  resolveTokenPepper,
+  resolveDataEncryptionKey,
+  computeTokenHash,
+  timingSafeEqualHex,
+  hashPin,
+  verifyPin,
+} = require('./src/services/cryptoVault');
+const { ALLOWED_CASE_TAGS, QUICK_REPLY_TEMPLATES } = require('./src/services/replyTemplates');
+const {
   sanitizeNoSqlPayload,
   sanitizeXssText,
   createLocalGuardMiddleware,
+  createLookupRateLimiter,
 } = require('./src/services/localGuard');
 const {
   STANDARD_REFUSAL_MESSAGE,
@@ -43,6 +62,7 @@ const { buildFallbackAnalysis, buildInstantChatFirstAid } = require('./src/servi
 const {
   JWT_EXPIRES_SECONDS,
   resolveJwtSecret,
+  validateStrongPassword,
   hashPassword,
   verifyPassword,
   signAuthToken,
@@ -50,6 +70,7 @@ const {
   clearAuthCookie,
   createLoginRateLimiter,
   createAuthMiddleware,
+  requirePasswordChanged,
 } = require('./src/services/auth');
 const {
   ANALYSIS_RESPONSE_SCHEMA,
@@ -64,6 +85,17 @@ const MAX_STORED_IMAGE_BYTES = 4 * 1024 * 1024;
 const ANALYSIS_CACHE_TTL_MS = 30 * 60 * 1000;
 const ANALYSIS_CACHE_MAX_ENTRIES = 200;
 
+const ONE_TIME_TOKEN_WARNING =
+  'Hệ thống không lưu mã gốc để bảo vệ bạn, hãy cất giữ cẩn thận. Mã này chỉ hiển thị DUY NHẤT 1 LẦN.';
+
+const OptionalPinSchema = z
+  .string()
+  .trim()
+  .refine((v) => v === '' || PIN_REGEX.test(v), 'Mã PIN phải gồm 4 đến 6 chữ số.')
+  .optional()
+  .nullable()
+  .transform((v) => (v ? String(v).trim() : ''));
+
 const AnalyzeRequestSchema = z.object({
   text: z.string().max(6000).optional(),
   imageDataUrl: z.string().max(12 * 1024 * 1024).nullable().optional(),
@@ -75,6 +107,7 @@ const SubmitReportSchema = z.object({
   text: z.string().max(6000).optional().default(''),
   student_note: z.string().max(2000).optional().default(''),
   imageDataUrl: z.string().max(12 * 1024 * 1024).nullable().optional(),
+  pin: OptionalPinSchema,
   hp_website: z.string().max(500).optional().default(''),
 });
 
@@ -84,8 +117,26 @@ const CreateTicketSchema = z.object({
   ocr_text: z.string().max(12000).optional().default(''),
   student_note: z.string().max(2000).optional().default(''),
   evidence_image: z.string().max(6 * 1024 * 1024).nullable().optional(),
+  pin: OptionalPinSchema,
   hp_website: z.string().max(500).optional().default(''),
   analysis: AnalysisResultSchema,
+});
+
+const StudentLookupSchema = z.object({
+  tokenId: z.string().trim().min(5, 'Vui lòng nhập Mã Tra Cứu hợp lệ.').max(64),
+  pin: z.string().trim().max(16).optional().nullable(),
+});
+
+const StudentMessageSchema = z.object({
+  tokenId: z.string().trim().min(5, 'Vui lòng nhập Mã Tra Cứu hợp lệ.').max(64),
+  pin: z.string().trim().max(16).optional().nullable(),
+  content: z
+    .string()
+    .trim()
+    .min(1, 'Vui lòng nhập nội dung tin nhắn.')
+    .max(4000, 'Tin nhắn tối đa 4.000 ký tự.'),
+  askAi: z.boolean().optional().default(false),
+  hp_website: z.string().max(500).optional().default(''),
 });
 
 const MessageInputSchema = z.object({
@@ -100,6 +151,51 @@ const MessageInputSchema = z.object({
 
 const StatusUpdateSchema = z.object({
   status: z.enum(ALLOWED_STATUSES),
+});
+
+const AssignCaseSchema = z.object({
+  counselorUsername: z.string().trim().toLowerCase().max(40).nullable().optional(),
+  assignedCounselor: z.string().trim().toLowerCase().max(40).nullable().optional(),
+});
+
+const InternalNoteSchema = z.object({
+  content: z
+    .string()
+    .trim()
+    .min(1, 'Vui lòng nhập nội dung ghi chú nội bộ.')
+    .max(2000, 'Ghi chú nội bộ tối đa 2.000 ký tự.'),
+});
+
+const UpdateRiskSchema = z.object({
+  riskLevel: z.coerce.number().int().min(1).max(3),
+  reason: z
+    .string()
+    .trim()
+    .min(3, 'Vui lòng nhập lý do điều chỉnh mức độ rủi ro (tối thiểu 3 ký tự).')
+    .max(600),
+});
+
+const UpdateTagsSchema = z.object({
+  tags: z.array(z.string().trim().min(1).max(60)).max(12),
+});
+
+const SetChatLockSchema = z.object({
+  isChatLocked: z.boolean(),
+  reason: z.string().trim().max(500).optional().default(''),
+});
+
+const AuditLogsQuerySchema = z.object({
+  action: z.string().trim().max(64).optional(),
+  actorUsername: z.string().trim().max(64).optional(),
+  targetCaseCode: z.string().trim().max(64).optional(),
+  page: z.coerce.number().int().min(1).max(1000).optional().default(1),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(30),
+});
+
+const ChangePasswordSchema = z.object({
+  currentPassword: z.string().max(128).optional(),
+  newPassword: z.string().min(8, 'Mật khẩu mới tối thiểu 8 ký tự.').max(128).optional(),
+  password: z.string().min(8, 'Mật khẩu mới tối thiểu 8 ký tự.').max(128).optional(),
 });
 
 const ChatRequestSchema = z.object({
@@ -268,6 +364,8 @@ function createApp(options = {}) {
 
   const geminiModel = resolveDefaultModel(options.geminiModel);
   const jwtSecret = resolveJwtSecret(options.jwtSecret);
+  const tokenPepper = resolveTokenPepper(options.tokenPepper);
+  const dataEncryptionKey = resolveDataEncryptionKey(options.dataEncryptionKey);
   const explicitKeysProvided =
     options.geminiApiKeys !== undefined || options.geminiApiKey !== undefined;
   const rawKeys = explicitKeysProvided
@@ -295,6 +393,7 @@ function createApp(options = {}) {
     });
 
   const loginLimiter = createLoginRateLimiter(options.loginRateLimit);
+  const lookupLimiter = createLookupRateLimiter(options.lookupRateLimit);
   const { requireAuth, requireRole } = createAuthMiddleware(db, jwtSecret);
   const localGuard = createLocalGuardMiddleware(options.localGuardOptions || options.localGuard);
 
@@ -332,6 +431,7 @@ function createApp(options = {}) {
   async function inspectUploadedImage(buffer, maxBytes) {
     const inspection = await nativeCore.inspectAndHashImage(buffer, { maxBytes });
     if (!inspection || !inspection.valid) {
+      localGuard.recordBlocked?.('blockedImageGate');
       return {
         ok: false,
         status: 400,
@@ -342,6 +442,7 @@ function createApp(options = {}) {
       };
     }
     if (inspection.qualityPassed === false) {
+      localGuard.recordBlocked?.('blockedImageGate');
       return {
         ok: false,
         status: 400,
@@ -520,7 +621,7 @@ function createApp(options = {}) {
     let ocrText = '';
     let ocrMeta = { confidence: 0, durationMs: 0, darkModeInverted: false, fromCache: false };
     let isDuplicate = false;
-    let duplicateOfTokenId = null;
+    let duplicateOfCaseCode = null;
     let duplicateReason = null;
     let similarityScore = 0;
 
@@ -579,7 +680,7 @@ function createApp(options = {}) {
           );
           if (exactFullMatch) {
             isDuplicate = true;
-            duplicateOfTokenId = exactFullMatch.tokenId;
+            duplicateOfCaseCode = exactFullMatch.caseCode || null;
             duplicateReason = 'IMAGE_EXACT';
             similarityScore = 1;
 
@@ -600,10 +701,10 @@ function createApp(options = {}) {
               imagePerceptualHash,
               imagePhash,
               forensics,
-              contentHash: computeContentHash(coreText),
-              contentTokens: tokenizeText(coreText),
+              contentHash: computeContentHash(coreText, tokenPepper),
+              contentTokens: tokenizeText(coreText, { pepper: tokenPepper }),
               isDuplicate,
-              duplicateOfTokenId,
+              duplicateOfCaseCode,
               duplicateReason,
               similarityScore,
               cached: true,
@@ -643,6 +744,7 @@ function createApp(options = {}) {
       ocrText,
     });
     if (postOcrScan.blocked) {
+      localGuard.recordBlocked?.('blockedPromptInjection');
       return {
         analysis: buildLayer1RefusalAnalysis(),
         ocrText: '',
@@ -654,7 +756,7 @@ function createApp(options = {}) {
         contentHash: '',
         contentTokens: [],
         isDuplicate: false,
-        duplicateOfTokenId: null,
+        duplicateOfCaseCode: null,
         duplicateReason: null,
         similarityScore: 0,
         cached: false,
@@ -667,8 +769,8 @@ function createApp(options = {}) {
     }
 
     const combinedText = [cleanText, cleanNote, ocrText].filter(Boolean).join('\n').trim();
-    const contentHash = computeContentHash(combinedText);
-    const contentTokens = tokenizeText(combinedText);
+    const contentHash = computeContentHash(combinedText, tokenPepper);
+    const contentTokens = tokenizeText(combinedText, { pepper: tokenPepper });
 
     const dupText = findDuplicateContent({
       combinedText,
@@ -676,6 +778,7 @@ function createApp(options = {}) {
       contentTokens,
       studentNote: cleanNote,
       recentReports,
+      pepper: tokenPepper,
     });
 
     const matchedNoteNorm = dupText ? normalizeText(dupText.matchedReport.studentNote || '') : '';
@@ -683,7 +786,7 @@ function createApp(options = {}) {
 
     if (dupText && !hasDifferentNote) {
       isDuplicate = true;
-      duplicateOfTokenId = dupText.matchedReport.tokenId;
+      duplicateOfCaseCode = dupText.duplicateOfCaseCode || dupText.matchedReport.caseCode || null;
       duplicateReason = dupText.reason;
       similarityScore = dupText.similarity;
 
@@ -702,7 +805,7 @@ function createApp(options = {}) {
         contentHash,
         contentTokens,
         isDuplicate,
-        duplicateOfTokenId,
+        duplicateOfCaseCode,
         duplicateReason,
         similarityScore,
         cached: true,
@@ -792,7 +895,7 @@ function createApp(options = {}) {
         contentHash,
         contentTokens,
         isDuplicate: true,
-        duplicateOfTokenId: simMatchedReport.tokenId,
+        duplicateOfCaseCode: simMatchedReport.caseCode || null,
         duplicateReason: simMatchedReason,
         similarityScore: simMatchedSimilarity,
         cached: true,
@@ -822,7 +925,7 @@ function createApp(options = {}) {
         contentHash,
         contentTokens,
         isDuplicate: false,
-        duplicateOfTokenId: null,
+        duplicateOfCaseCode: null,
         duplicateReason: null,
         similarityScore: 0,
         cached: true,
@@ -856,7 +959,7 @@ function createApp(options = {}) {
         contentHash,
         contentTokens,
         isDuplicate: false,
-        duplicateOfTokenId: null,
+        duplicateOfCaseCode: null,
         duplicateReason: null,
         similarityScore: 0,
         cached: false,
@@ -897,7 +1000,9 @@ function createApp(options = {}) {
       const modelUsed = rawAnalysis?.__modelUsed || geminiModel;
       const analysis = guardAiAnalysisOutput(rawAnalysis);
       const isFlagged = Boolean(analysis.is_off_topic || analysis.suspected_injection);
-      if (!isFlagged) {
+      if (isFlagged) {
+        localGuard.recordBlocked?.('blockedPromptInjection');
+      } else {
         setCachedAnalysis(cacheKey, analysis, modelUsed);
       }
 
@@ -912,7 +1017,7 @@ function createApp(options = {}) {
         contentHash,
         contentTokens,
         isDuplicate: false,
-        duplicateOfTokenId: null,
+        duplicateOfCaseCode: null,
         duplicateReason: null,
         similarityScore: 0,
         cached: false,
@@ -940,7 +1045,7 @@ function createApp(options = {}) {
         contentHash,
         contentTokens,
         isDuplicate: false,
-        duplicateOfTokenId: null,
+        duplicateOfCaseCode: null,
         duplicateReason: null,
         similarityScore: 0,
         cached: false,
@@ -1044,6 +1149,16 @@ function createApp(options = {}) {
   app.use(express.json({ limit: '12mb' }));
   app.use(sanitizeNoSqlPayload());
 
+  // Zero-Log & Strict Privacy Headers trên toàn bộ phân hệ Học sinh (no-store, no-referrer, 0 cookie)
+  app.use(['/api/student', '/api/reports', '/api/tickets', '/api/analyze', '/api/chat'], (_req, res, next) => {
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'geolocation=(), camera=(), microphone=()');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.removeHeader('Set-Cookie');
+    next();
+  });
+
   app.get('/vendor/chart.umd.min.js', (_req, res) => {
     res.sendFile(path.join(__dirname, 'node_modules', 'chart.js', 'dist', 'chart.umd.min.js'));
   });
@@ -1061,11 +1176,18 @@ function createApp(options = {}) {
 
   // ==================== HEALTH & CONFIG ====================
   function getSafeGuardMeta() {
+    const stats = typeof localGuard.getStats === 'function' ? localGuard.getStats() : {};
     return {
       enabled: true,
-      windowMs: Number(process.env.GUARD_WINDOW_MS) || 10 * 60 * 1000,
-      reportMaxReq: Number(process.env.GUARD_REPORT_MAX_REQ) || 25,
-      chatMaxReq: Number(process.env.GUARD_CHAT_MAX_REQ) || 40,
+      windowMs: Number(stats.windowMs || process.env.GUARD_WINDOW_MS || 10 * 60 * 1000),
+      reportMaxReq: Number(stats.reportMax || process.env.GUARD_REPORT_MAX_REQ || 25),
+      chatMaxReq: Number(stats.chatMax || process.env.GUARD_CHAT_MAX_REQ || 40),
+      blockedSpam: Number(stats.blockedSpam || 0),
+      blockedGibberish: Number(stats.blockedGibberish || 0),
+      blockedPromptInjection: Number(stats.blockedPromptInjection || 0),
+      blockedImageGate: Number(stats.blockedImageGate || 0),
+      blockedBruteForce: Number(stats.blockedBruteForce || 0),
+      blockedTotal: Number(stats.blockedTotal || 0),
       analyzeCache: analyzeCache.stats(),
     };
   }
@@ -1135,6 +1257,7 @@ function createApp(options = {}) {
 
     const layer1Scan = scanPromptInjection({ text });
     if (layer1Scan.blocked) {
+      localGuard.recordBlocked?.('blockedPromptInjection');
       const rateCheck = localGuard.checkRateLimitOnly(req, 'analyze');
       if (!rateCheck.allowed) {
         return {
@@ -1220,7 +1343,7 @@ function createApp(options = {}) {
         forensics: checked.forensics,
         deduplication: {
           isDuplicate: false,
-          duplicateOfTokenId: null,
+          duplicateOfCaseCode: null,
           reason: null,
           similarity: 0,
         },
@@ -1250,7 +1373,7 @@ function createApp(options = {}) {
         forensics: result.forensics,
         deduplication: {
           isDuplicate: result.isDuplicate,
-          duplicateOfTokenId: result.duplicateOfTokenId,
+          duplicateOfCaseCode: result.duplicateOfCaseCode || null,
           reason: result.duplicateReason,
           similarity: result.similarityScore,
         },
@@ -1291,7 +1414,7 @@ function createApp(options = {}) {
         forensics: checked.forensics,
         deduplication: {
           isDuplicate: false,
-          duplicateOfTokenId: null,
+          duplicateOfCaseCode: null,
           reason: null,
           similarity: 0,
         },
@@ -1363,7 +1486,7 @@ function createApp(options = {}) {
         forensics: result.forensics,
         deduplication: {
           isDuplicate: result.isDuplicate,
-          duplicateOfTokenId: result.duplicateOfTokenId,
+          duplicateOfCaseCode: result.duplicateOfCaseCode || null,
           reason: result.duplicateReason,
           similarity: result.similarityScore,
         },
@@ -1387,19 +1510,53 @@ function createApp(options = {}) {
    * Luồng 1 bước trọn vẹn cho Học sinh:
    * Nhập nội dung / ảnh -> Magic Bytes & Forensics -> OCR + Layer 1 Firewall + Lọc trùng + Cloud AI -> Lưu MongoDB + Cấp Token ID + Real-time Alert nếu Mức 3.
    */
+  async function stripEvidenceImageMetadata(parsedImage, fallbackDataUrl = '') {
+    const src =
+      parsedImage && Buffer.isBuffer(parsedImage.buffer) && parsedImage.buffer.length > 0
+        ? parsedImage
+        : typeof fallbackDataUrl === 'string' && fallbackDataUrl
+          ? parseImageDataUrl(fallbackDataUrl)
+          : null;
+    if (!src) return null;
+    const targetFmt =
+      src.mimeType === 'image/png' ? 'png' : src.mimeType === 'image/webp' ? 'webp' : 'jpeg';
+    const strippedBuf = await nativeCore.stripImageMetadata(src.buffer, targetFmt);
+    const outMime =
+      targetFmt === 'png' ? 'image/png' : targetFmt === 'webp' ? 'image/webp' : 'image/jpeg';
+    return `data:${outMime};base64,${strippedBuf.toString('base64')}`;
+  }
+
+  async function safeAuditLog(entry) {
+    try {
+      await db.appendAuditLog(entry);
+    } catch {
+      // Non-blocking audit fallback
+    }
+  }
+
   async function persistReportAndBroadcast({
     gradeLevel,
     textContent,
     studentNote,
+    parsedImage,
     evidenceImage,
+    pin,
     pipelineResult,
   }) {
+    const cleanEvidenceImage = await stripEvidenceImageMetadata(parsedImage, evidenceImage);
+    const tokenId = generateCryptographicToken();
+    const tokenHash = computeTokenHash(tokenId, tokenPepper);
+    const pinHash = pin ? await hashPin(pin) : null;
+
     const report = await db.createReport({
+      tokenHash,
+      pinHash,
+      hasPin: Boolean(pinHash),
       gradeLevel,
       textContent,
       ocrText: pipelineResult.ocrText || '',
       studentNote,
-      evidenceImage,
+      evidenceImage: cleanEvidenceImage,
       imageHash: pipelineResult.imageHash,
       imagePerceptualHash: pipelineResult.imagePerceptualHash,
       imagePhash: pipelineResult.imagePhash || null,
@@ -1409,7 +1566,7 @@ function createApp(options = {}) {
       contentHash: pipelineResult.contentHash,
       contentTokens: pipelineResult.contentTokens,
       isDuplicate: pipelineResult.isDuplicate,
-      duplicateOfTokenId: pipelineResult.duplicateOfTokenId,
+      duplicateOfCaseCode: pipelineResult.duplicateOfCaseCode || null,
       duplicateReason: pipelineResult.duplicateReason,
       riskLevel: pipelineResult.analysis.risk_level,
       category: pipelineResult.analysis.category,
@@ -1423,7 +1580,7 @@ function createApp(options = {}) {
 
     if (report.riskLevel === 3) {
       broadcastCounselorEvent('urgent_report', {
-        tokenId: report.tokenId,
+        caseCode: report.caseCode,
         riskLevel: report.riskLevel,
         category: report.category,
         excerpt: report.evidenceExcerpt,
@@ -1433,7 +1590,7 @@ function createApp(options = {}) {
       });
     } else {
       broadcastCounselorEvent('new_report', {
-        tokenId: report.tokenId,
+        caseCode: report.caseCode,
         riskLevel: report.riskLevel,
         category: report.category,
         authenticityScore: report.authenticityScore,
@@ -1442,7 +1599,30 @@ function createApp(options = {}) {
       });
     }
 
-    return report;
+    return { report, tokenId };
+  }
+
+  const ONE_TIME_TOKEN_WARNING =
+    'Mã bí mật (Secret Token) này CHỈ HIỂN THỊ DUY NHẤT MỘT LẦN và không được lưu trữ nguyên bản trên máy chủ. Hãy lưu lại ngay để tra cứu tiến trình xử lý.';
+
+  function buildCreatedReportResponse(report, tokenId) {
+    return {
+      tokenId,
+      caseCode: report.caseCode,
+      hasPin: Boolean(report.hasPin),
+      gradeLevel: report.gradeLevel,
+      riskLevel: report.riskLevel,
+      urgentAlert: report.urgentAlert,
+      category: report.category,
+      status: report.status,
+      isDuplicate: Boolean(report.isDuplicate),
+      duplicateOfCaseCode: report.duplicateOfCaseCode || null,
+      ocrText: report.ocrText || '',
+      authenticityScore: report.authenticityScore ?? 100,
+      suspectedAiOrEdited: Boolean(report.suspectedAiOrEdited),
+      forensicsReasons: Array.isArray(report.forensicsReasons) ? report.forensicsReasons : [],
+      createdAt: report.createdAt,
+    };
   }
 
   async function validateAndGuardReportRequest(req) {
@@ -1460,7 +1640,7 @@ function createApp(options = {}) {
       return { status: 400, code: 'BOT_DETECTED', error: 'Yêu cầu không hợp lệ.' };
     }
 
-    const { grade_level, text, student_note, imageDataUrl } = parsed.data;
+    const { grade_level, text, student_note, imageDataUrl, pin } = parsed.data;
     const cleanText = sanitizeXssText(text).trim();
     const cleanNote = sanitizeXssText(student_note).trim();
 
@@ -1474,6 +1654,7 @@ function createApp(options = {}) {
 
     const layer1Scan = scanPromptInjection({ text: cleanText, studentNote: cleanNote });
     if (layer1Scan.blocked) {
+      localGuard.recordBlocked?.('blockedPromptInjection');
       const rateCheck = localGuard.checkRateLimitOnly(req, 'report');
       if (!rateCheck.allowed) {
         return {
@@ -1541,6 +1722,7 @@ function createApp(options = {}) {
       grade_level,
       cleanText,
       cleanNote,
+      pin: pin || null,
       parsedImage,
       imageInspection,
       forensics,
@@ -1576,6 +1758,7 @@ function createApp(options = {}) {
       });
 
       if (pipelineResult.blockedByFirewall) {
+        localGuard.recordBlocked?.('blockedPromptInjection');
         return res.status(400).json({
           ok: false,
           code: 'PROMPT_INJECTION_BLOCKED',
@@ -1587,11 +1770,12 @@ function createApp(options = {}) {
         });
       }
 
-      const report = await persistReportAndBroadcast({
+      const { report, tokenId } = await persistReportAndBroadcast({
         gradeLevel: checked.grade_level,
         textContent: checked.cleanText,
         studentNote: checked.cleanNote,
-        evidenceImage: checked.parsedImage ? checked.parsedImage.normalizedDataUrl : null,
+        parsedImage: checked.parsedImage,
+        pin: checked.pin,
         pipelineResult,
       });
 
@@ -1606,26 +1790,13 @@ function createApp(options = {}) {
         forensics: pipelineResult.forensics,
         deduplication: {
           isDuplicate: pipelineResult.isDuplicate,
-          duplicateOfTokenId: pipelineResult.duplicateOfTokenId,
+          duplicateOfCaseCode: pipelineResult.duplicateOfCaseCode || null,
           reason: pipelineResult.duplicateReason,
           similarity: pipelineResult.similarityScore,
         },
         analysis: pipelineResult.analysis,
-        report: {
-          tokenId: report.tokenId,
-          gradeLevel: report.gradeLevel,
-          riskLevel: report.riskLevel,
-          urgentAlert: report.urgentAlert,
-          category: report.category,
-          status: report.status,
-          isDuplicate: report.isDuplicate,
-          duplicateOfTokenId: report.duplicateOfTokenId,
-          ocrText: report.ocrText,
-          authenticityScore: report.authenticityScore,
-          suspectedAiOrEdited: report.suspectedAiOrEdited,
-          forensicsReasons: report.forensicsReasons,
-          createdAt: report.createdAt,
-        },
+        oneTimeWarning: ONE_TIME_TOKEN_WARNING,
+        report: buildCreatedReportResponse(report, tokenId),
       });
     } catch (err) {
       return next(err);
@@ -1679,7 +1850,7 @@ function createApp(options = {}) {
             sentFirstAidStage = true;
             sendSseEvent(res, 'stage', {
               step: 'first_aid',
-              label: 'Đang hoàn tất sơ cứu tâm lý & cấp mã Token ID bảo mật...',
+              label: 'Đang hoàn tất sơ cứu tâm lý & cấp Mã Bí Mật một lần...',
               percent: 86,
               elapsedMs: elapsed(),
             });
@@ -1691,6 +1862,7 @@ function createApp(options = {}) {
       if (abortController.signal.aborted) return res.end();
 
       if (pipelineResult.blockedByFirewall) {
+        localGuard.recordBlocked?.('blockedPromptInjection');
         sendSseEvent(res, 'error', {
           ok: false,
           status: 400,
@@ -1704,17 +1876,18 @@ function createApp(options = {}) {
         return res.end();
       }
 
-      const report = await persistReportAndBroadcast({
+      const { report, tokenId } = await persistReportAndBroadcast({
         gradeLevel: checked.grade_level,
         textContent: checked.cleanText,
         studentNote: checked.cleanNote,
-        evidenceImage: checked.parsedImage ? checked.parsedImage.normalizedDataUrl : null,
+        parsedImage: checked.parsedImage,
+        pin: checked.pin,
         pipelineResult,
       });
 
       sendSseEvent(res, 'stage', {
         step: 'done',
-        label: 'Hoàn tất phân tích & đã cấp Mã Tra Cứu Ẩn Danh',
+        label: 'Hoàn tất phân tích & đã cấp Mã Bí Mật Ẩn Danh (hiển thị 1 lần)',
         percent: 100,
         elapsedMs: elapsed(),
       });
@@ -1729,26 +1902,13 @@ function createApp(options = {}) {
         forensics: pipelineResult.forensics,
         deduplication: {
           isDuplicate: pipelineResult.isDuplicate,
-          duplicateOfTokenId: pipelineResult.duplicateOfTokenId,
+          duplicateOfCaseCode: pipelineResult.duplicateOfCaseCode || null,
           reason: pipelineResult.duplicateReason,
           similarity: pipelineResult.similarityScore,
         },
         analysis: pipelineResult.analysis,
-        report: {
-          tokenId: report.tokenId,
-          gradeLevel: report.gradeLevel,
-          riskLevel: report.riskLevel,
-          urgentAlert: report.urgentAlert,
-          category: report.category,
-          status: report.status,
-          isDuplicate: report.isDuplicate,
-          duplicateOfTokenId: report.duplicateOfTokenId,
-          ocrText: report.ocrText,
-          authenticityScore: report.authenticityScore,
-          suspectedAiOrEdited: report.suspectedAiOrEdited,
-          forensicsReasons: report.forensicsReasons,
-          createdAt: report.createdAt,
-        },
+        oneTimeWarning: ONE_TIME_TOKEN_WARNING,
+        report: buildCreatedReportResponse(report, tokenId),
       });
       return res.end();
     } catch (error) {
@@ -1774,7 +1934,7 @@ function createApp(options = {}) {
       });
     }
 
-    const { grade_level, reported_text, ocr_text, student_note, evidence_image, hp_website, analysis } =
+    const { grade_level, reported_text, ocr_text, student_note, evidence_image, pin, hp_website, analysis } =
       parsedBody.data;
 
     if (String(hp_website || '').trim()) {
@@ -1799,6 +1959,7 @@ function createApp(options = {}) {
       ocrText: cleanOcr,
     });
     if (layer1Scan.blocked) {
+      localGuard.recordBlocked?.('blockedPromptInjection');
       const rateCheck = localGuard.checkRateLimitOnly(req, 'report');
       if (!rateCheck.allowed) {
         return sendGuardRejection(res, rateCheck);
@@ -1863,8 +2024,8 @@ function createApp(options = {}) {
       }
       const imagePhash = parsedImage ? imageInspection?.phash || null : null;
       const combined = [cleanReported, cleanNote, cleanOcr].filter(Boolean).join('\n').trim();
-      const contentHash = computeContentHash(combined);
-      const contentTokens = tokenizeText(combined);
+      const contentHash = computeContentHash(combined, tokenPepper);
+      const contentTokens = tokenizeText(combined, { pepper: tokenPepper });
       const guardedAnalysis = guardAiAnalysisOutput({
         ...analysis,
         evidence_excerpt: sanitizeXssText(analysis.evidence_excerpt || ''),
@@ -1876,11 +2037,12 @@ function createApp(options = {}) {
           : [],
       });
 
-      const report = await persistReportAndBroadcast({
+      const { report, tokenId } = await persistReportAndBroadcast({
         gradeLevel: grade_level,
         textContent: cleanReported,
         studentNote: cleanNote,
-        evidenceImage: parsedImage ? parsedImage.normalizedDataUrl : null,
+        parsedImage,
+        pin: pin || null,
         pipelineResult: {
           ocrText: cleanOcr,
           imageHash,
@@ -1890,17 +2052,149 @@ function createApp(options = {}) {
           contentHash,
           contentTokens,
           isDuplicate: false,
-          duplicateOfTokenId: null,
+          duplicateOfCaseCode: null,
           duplicateReason: null,
           analysis: guardedAnalysis,
         },
       });
 
+      const createdSummary = buildCreatedReportResponse(report, tokenId);
       return res.status(201).json({
         ok: true,
+        oneTimeWarning: ONE_TIME_TOKEN_WARNING,
         forensics,
-        report,
-        ticket: report,
+        report: createdSummary,
+        ticket: createdSummary,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  const LOOKUP_FAILURE_DELAY_MS = 120;
+  function waitMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function resolveStudentAccess(req, rawToken, rawPin = '', { includeMessages = true } = {}) {
+    const limitStatus = lookupLimiter.checkLimit(req);
+    if (!limitStatus.allowed) {
+      localGuard.recordBlocked?.('blockedBruteForce');
+      return {
+        ok: false,
+        status: 429,
+        retryAfterSeconds: limitStatus.retryAfterSeconds,
+        code: 'RATE_LIMITED',
+        error: `Bạn đã tra cứu sai quá nhiều lần. Vui lòng thử lại sau ${Math.ceil(
+          limitStatus.retryAfterSeconds / 60
+        )} phút.`,
+      };
+    }
+
+    const tokenId = canonicalizeToken(rawToken);
+    if (!tokenId || !TOKEN_ID_REGEX.test(tokenId)) {
+      lookupLimiter.recordFailure(req);
+      await waitMs(LOOKUP_FAILURE_DELAY_MS);
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_TOKEN_ID',
+        error: 'Mã bí mật không đúng định dạng (ví dụ: SS-XXXX-XXXX-XXXX-XXXX-XXXX).',
+      };
+    }
+
+    const tokenHash = computeTokenHash(tokenId, tokenPepper);
+    if (!tokenHash) {
+      lookupLimiter.recordFailure(req);
+      await waitMs(LOOKUP_FAILURE_DELAY_MS);
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_TOKEN_ID',
+        error: 'Mã bí mật không hợp lệ.',
+      };
+    }
+
+    const found = await db.getReportByTokenHash(tokenHash, { includeMessages });
+    if (!found || !found.report) {
+      lookupLimiter.recordFailure(req);
+      await waitMs(LOOKUP_FAILURE_DELAY_MS);
+      return {
+        ok: false,
+        status: 404,
+        code: 'NOT_FOUND',
+        error: 'Không tìm thấy hồ sơ với mã bí mật này.',
+      };
+    }
+
+    if (found.report.hasPin) {
+      const pinCandidate = String(rawPin || '').trim();
+      if (!pinCandidate) {
+        await waitMs(LOOKUP_FAILURE_DELAY_MS);
+        return {
+          ok: false,
+          status: 401,
+          code: 'PIN_REQUIRED',
+          requiresPin: true,
+          error: 'Hồ sơ này được bảo vệ bằng mã PIN. Vui lòng nhập mã PIN để xem chi tiết.',
+        };
+      }
+      const pinOk = await verifyPin(pinCandidate, found.pinHash);
+      if (!pinOk) {
+        lookupLimiter.recordFailure(req);
+        await waitMs(LOOKUP_FAILURE_DELAY_MS);
+        return {
+          ok: false,
+          status: 401,
+          code: 'INVALID_PIN',
+          requiresPin: true,
+          error: 'Mã PIN bảo vệ không chính xác.',
+        };
+      }
+    }
+
+    lookupLimiter.resetLimit(req);
+    return {
+      ok: true,
+      tokenId,
+      report: found.report,
+      messages: found.messages || [],
+    };
+  }
+
+  function sendStudentAccessError(res, access) {
+    if (access.retryAfterSeconds) {
+      res.setHeader('Retry-After', String(access.retryAfterSeconds));
+    }
+    return res.status(access.status).json({
+      ok: false,
+      code: access.code,
+      requiresPin: Boolean(access.requiresPin),
+      retryAfterSeconds: access.retryAfterSeconds,
+      error: access.error,
+    });
+  }
+
+  app.post('/api/student/lookup', async (req, res, next) => {
+    const parsed = StudentLookupSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: parsed.error.issues[0]?.message || 'Thông tin tra cứu không hợp lệ.',
+      });
+    }
+    try {
+      const access = await resolveStudentAccess(req, parsed.data.tokenId, parsed.data.pin || '');
+      if (!access.ok) {
+        return sendStudentAccessError(res, access);
+      }
+      const safeReport = sanitizeReportForStudent(access.report);
+      return res.json({
+        ok: true,
+        report: safeReport,
+        ticket: safeReport,
+        messages: access.messages,
       });
     } catch (err) {
       return next(err);
@@ -1908,28 +2202,19 @@ function createApp(options = {}) {
   });
 
   async function handleGetReportByToken(req, res, next) {
-    const tokenId = String(req.params.tokenId || req.params.code || '').trim().toUpperCase();
-    if (!TOKEN_ID_REGEX.test(tokenId)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_TOKEN_ID',
-        error: 'Mã tra cứu không đúng định dạng (ví dụ: SH-8F3K2P9A).',
-      });
-    }
+    const rawToken = req.params.tokenId || req.params.code || '';
+    const rawPin = req.get('x-lookup-pin') || (typeof req.query?.pin === 'string' ? req.query.pin : '');
     try {
-      const result = await db.getReportWithMessages(tokenId);
-      if (!result) {
-        return res.status(404).json({
-          ok: false,
-          code: 'NOT_FOUND',
-          error: 'Không tìm thấy hồ sơ với mã tra cứu này.',
-        });
+      const access = await resolveStudentAccess(req, rawToken, rawPin);
+      if (!access.ok) {
+        return sendStudentAccessError(res, access);
       }
+      const safeReport = sanitizeReportForStudent(access.report);
       return res.json({
         ok: true,
-        report: result.report,
-        ticket: result.report,
-        messages: result.messages,
+        report: safeReport,
+        ticket: safeReport,
+        messages: access.messages,
       });
     } catch (err) {
       return next(err);
@@ -1939,31 +2224,21 @@ function createApp(options = {}) {
   app.get('/api/reports/:tokenId', handleGetReportByToken);
   app.get('/api/tickets/:code', handleGetReportByToken);
 
-  async function handleStudentPostMessage(req, res, next) {
-    const tokenId = String(req.params.tokenId || req.params.code || '').trim().toUpperCase();
-    if (!TOKEN_ID_REGEX.test(tokenId)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_TOKEN_ID',
-        error: 'Mã tra cứu không đúng định dạng.',
-      });
-    }
-
-    const parsed = MessageInputSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({
-        ok: false,
-        code: 'VALIDATION_ERROR',
-        error: parsed.error.issues[0]?.message || 'Nội dung tin nhắn không hợp lệ.',
-      });
-    }
-
-    const hpWebsite = String(parsed.data.hp_website || '').trim();
-    if (hpWebsite) {
+  async function processStudentMessageRequest({
+    req,
+    res,
+    next,
+    rawToken,
+    rawPin,
+    content,
+    askAi,
+    hpWebsite,
+  }) {
+    if (String(hpWebsite || '').trim()) {
       return res.status(400).json({ ok: false, code: 'BOT_DETECTED', error: 'Yêu cầu không hợp lệ.' });
     }
 
-    const cleanContent = sanitizeXssText(parsed.data.content).trim();
+    const cleanContent = sanitizeXssText(content).trim();
     if (!cleanContent) {
       return res.status(400).json({
         ok: false,
@@ -1974,6 +2249,7 @@ function createApp(options = {}) {
 
     const layer1Scan = scanPromptInjection({ message: cleanContent });
     if (layer1Scan.blocked) {
+      localGuard.recordBlocked?.('blockedPromptInjection');
       const rateCheck = localGuard.checkRateLimitOnly(req, 'message');
       if (!rateCheck.allowed) {
         return sendGuardRejection(res, rateCheck);
@@ -2001,7 +2277,23 @@ function createApp(options = {}) {
     }
 
     try {
-      const added = await db.addMessage(tokenId, 'STUDENT', cleanContent);
+      const access = await resolveStudentAccess(req, rawToken, rawPin, { includeMessages: true });
+      if (!access.ok) {
+        return sendStudentAccessError(res, access);
+      }
+
+      if (access.report.isChatLocked) {
+        return res.status(403).json({
+          ok: false,
+          code: 'CASE_CHAT_LOCKED',
+          error:
+            access.report.lockedReason ||
+            'Kênh trao đổi của hồ sơ này đã được Tổ tư vấn tạm khóa.',
+        });
+      }
+
+      const caseCode = access.report.caseCode;
+      const added = await db.addMessage(caseCode, 'STUDENT', cleanContent);
       if (!added) {
         return res.status(404).json({
           ok: false,
@@ -2011,15 +2303,15 @@ function createApp(options = {}) {
       }
 
       let aiMessage = null;
-      if (parsed.data.askAi) {
+      if (askAi) {
         let aiReply = buildInstantChatFirstAid(cleanContent);
         if (apiKeyPool.hasKeys() || hasCustomAiRunner) {
           try {
-            const ticketCtx = await db.getReportWithMessages(tokenId);
+            const ticketCtx = await db.getReportByCaseCode(caseCode, { includeMessages: true });
             const history = [];
             if (ticketCtx?.report) {
               const summaryParts = [
-                `Hồ sơ ${ticketCtx.report.tokenId} (Mức ${ticketCtx.report.riskLevel} - ${ticketCtx.report.category})`,
+                `Hồ sơ ${ticketCtx.report.caseCode} (Mức ${ticketCtx.report.riskLevel} - ${ticketCtx.report.category})`,
                 ticketCtx.report.textContent ? `Nội dung: ${ticketCtx.report.textContent.slice(0, 400)}` : '',
                 ticketCtx.report.ocrText ? `OCR từ ảnh: ${ticketCtx.report.ocrText.slice(0, 400)}` : '',
               ].filter(Boolean);
@@ -2043,18 +2335,19 @@ function createApp(options = {}) {
             // Giữ nguyên phản hồi sơ cứu tức thì nếu Cloud AI bận
           }
         }
-        const addedAi = await db.addMessage(tokenId, 'AI', aiReply);
+        const addedAi = await db.addMessage(caseCode, 'AI', aiReply);
         aiMessage = addedAi?.message || null;
       }
 
       broadcastCounselorEvent('student_message', {
-        tokenId,
+        caseCode,
         status: added.status,
         updatedAt: added.updatedAt,
       });
 
       return res.status(201).json({
         ok: true,
+        caseCode,
         message: added.message,
         aiMessage,
         status: added.status,
@@ -2063,6 +2356,50 @@ function createApp(options = {}) {
     } catch (err) {
       return next(err);
     }
+  }
+
+  app.post('/api/student/messages', async (req, res, next) => {
+    const parsed = StudentMessageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: parsed.error.issues[0]?.message || 'Nội dung tin nhắn không hợp lệ.',
+      });
+    }
+    return processStudentMessageRequest({
+      req,
+      res,
+      next,
+      rawToken: parsed.data.tokenId,
+      rawPin: parsed.data.pin || '',
+      content: parsed.data.content,
+      askAi: parsed.data.askAi,
+      hpWebsite: parsed.data.hp_website,
+    });
+  });
+
+  async function handleStudentPostMessage(req, res, next) {
+    const parsed = MessageInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: parsed.error.issues[0]?.message || 'Nội dung tin nhắn không hợp lệ.',
+      });
+    }
+    const rawPin =
+      req.get('x-lookup-pin') || (typeof req.body?.pin === 'string' ? req.body.pin : '');
+    return processStudentMessageRequest({
+      req,
+      res,
+      next,
+      rawToken: req.params.tokenId || req.params.code || '',
+      rawPin,
+      content: parsed.data.content,
+      askAi: parsed.data.askAi,
+      hpWebsite: parsed.data.hp_website,
+    });
   }
 
   app.post('/api/reports/:tokenId/messages', handleStudentPostMessage);
@@ -2107,6 +2444,7 @@ function createApp(options = {}) {
       history: cleanHistory,
     });
     if (layer1Scan.blocked) {
+      localGuard.recordBlocked?.('blockedPromptInjection');
       const rateCheck = localGuard.checkRateLimitOnly(req, 'chat');
       if (!rateCheck.allowed) {
         return {
@@ -2195,6 +2533,7 @@ function createApp(options = {}) {
       const guarded = guardAiChatOutput(result.reply);
       const isOffTopic = Boolean(result.is_off_topic || guarded.is_off_topic);
       const isGuarded = Boolean(result.guarded || guarded.guarded);
+      if (isGuarded) localGuard.recordBlocked?.('blockedPromptInjection');
       return res.json({
         ok: true,
         usedFallback: false,
@@ -2307,6 +2646,7 @@ function createApp(options = {}) {
       const isOffTopic = Boolean(result.is_off_topic || guarded.is_off_topic);
       const isGuarded = Boolean(result.guarded || guarded.guarded);
       if (isGuarded) {
+        localGuard.recordBlocked?.('blockedPromptInjection');
         sendSseEvent(res, 'delta', { text: guarded.reply });
       }
       sendSseEvent(res, 'done', {
@@ -2353,6 +2693,7 @@ function createApp(options = {}) {
     const username = parsed.data.username.toLowerCase();
     const limitStatus = loginLimiter.checkLimit(req, username);
     if (!limitStatus.allowed) {
+      localGuard.recordBlocked?.('blockedBruteForce');
       res.setHeader('Retry-After', String(limitStatus.retryAfterSeconds));
       return res.status(429).json({
         ok: false,
@@ -2368,6 +2709,13 @@ function createApp(options = {}) {
       const user = await db.getUserByUsername(username);
       if (!user) {
         loginLimiter.recordFailure(req, username);
+        await safeAuditLog({
+          actorUsername: username,
+          actorRole: 'ANONYMOUS',
+          action: 'LOGIN_FAILED',
+          targetUsername: username,
+          metadata: { reason: 'UNKNOWN_USER' },
+        });
         return res.status(401).json({
           ok: false,
           code: 'INVALID_CREDENTIALS',
@@ -2376,6 +2724,14 @@ function createApp(options = {}) {
       }
 
       if (!user.isActive) {
+        await safeAuditLog({
+          actorId: user.id,
+          actorUsername: user.username,
+          actorRole: user.role,
+          action: 'LOGIN_FAILED',
+          targetUsername: user.username,
+          metadata: { reason: 'ACCOUNT_DISABLED' },
+        });
         return res.status(403).json({
           ok: false,
           code: 'ACCOUNT_LOCKED',
@@ -2383,9 +2739,76 @@ function createApp(options = {}) {
         });
       }
 
+      if (user.lockedUntil && new Date(user.lockedUntil).getTime() > Date.now()) {
+        localGuard.recordBlocked?.('blockedBruteForce');
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((new Date(user.lockedUntil).getTime() - Date.now()) / 1000)
+        );
+        res.setHeader('Retry-After', String(retryAfterSeconds));
+        return res.status(423).json({
+          ok: false,
+          code: 'ACCOUNT_TEMP_LOCKED',
+          retryAfterSeconds,
+          lockedUntil: user.lockedUntil,
+          error: `Tài khoản tạm thời bị khóa do đăng nhập sai nhiều lần. Vui lòng thử lại sau ${Math.ceil(
+            retryAfterSeconds / 60
+          )} phút.`,
+        });
+      }
+
       const passwordOk = await verifyPassword(parsed.data.password, user.passwordHash);
       if (!passwordOk) {
         loginLimiter.recordFailure(req, username);
+        const attemptInfo = await db.recordFailedLoginAttempt(username, {
+          maxAttempts: 5,
+          lockDurationMs: 15 * 60 * 1000,
+        });
+        await safeAuditLog({
+          actorId: user.id,
+          actorUsername: user.username,
+          actorRole: user.role,
+          action: 'LOGIN_FAILED',
+          targetUsername: user.username,
+          metadata: {
+            failedAttempts: attemptInfo.failedLoginAttempts,
+            locked: Boolean(attemptInfo.locked),
+          },
+        });
+        if (attemptInfo.locked) {
+          localGuard.recordBlocked?.('blockedBruteForce');
+          await safeAuditLog({
+            actorId: user.id,
+            actorUsername: user.username,
+            actorRole: user.role,
+            action: 'LOGIN_LOCKED_ALERT',
+            targetUsername: user.username,
+            metadata: {
+              failedAttempts: attemptInfo.failedLoginAttempts,
+              lockedUntil: attemptInfo.lockedUntil,
+            },
+          });
+          broadcastCounselorEvent('security_alert', {
+            type: 'LOGIN_LOCKED_ALERT',
+            username: user.username,
+            failedAttempts: attemptInfo.failedLoginAttempts,
+            lockedUntil: attemptInfo.lockedUntil,
+            createdAt: new Date().toISOString(),
+          });
+          const retryAfterSeconds = attemptInfo.lockedUntil
+            ? Math.max(1, Math.ceil((new Date(attemptInfo.lockedUntil).getTime() - Date.now()) / 1000))
+            : 900;
+          res.setHeader('Retry-After', String(retryAfterSeconds));
+          return res.status(423).json({
+            ok: false,
+            code: 'ACCOUNT_TEMP_LOCKED',
+            retryAfterSeconds,
+            lockedUntil: attemptInfo.lockedUntil,
+            error: `Tài khoản bị tạm khóa do đăng nhập sai 5 lần liên tiếp. Vui lòng thử lại sau ${Math.ceil(
+              retryAfterSeconds / 60
+            )} phút.`,
+          });
+        }
         return res.status(401).json({
           ok: false,
           code: 'INVALID_CREDENTIALS',
@@ -2401,10 +2824,20 @@ function createApp(options = {}) {
       const token = signAuthToken(safeUser, jwtSecret);
       setAuthCookie(res, token, req);
 
+      await safeAuditLog({
+        actorId: safeUser.id,
+        actorUsername: safeUser.username,
+        actorRole: safeUser.role,
+        action: 'LOGIN',
+        targetUsername: safeUser.username,
+        metadata: { mustChangePassword: Boolean(safeUser.mustChangePassword) },
+      });
+
       return res.json({
         ok: true,
         token,
         expiresInSeconds: JWT_EXPIRES_SECONDS,
+        mustChangePassword: Boolean(safeUser.mustChangePassword),
         user: safeUser,
       });
     } catch (err) {
@@ -2421,8 +2854,92 @@ function createApp(options = {}) {
     res.json({ ok: true, user: req.user });
   });
 
+  app.post('/api/auth/change-password', requireAuth, async (req, res, next) => {
+    const parsed = ChangePasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: parsed.error.issues[0]?.message || 'Thông tin đổi mật khẩu không hợp lệ.',
+      });
+    }
+
+    const nextPassword = String(parsed.data.newPassword || parsed.data.password || '');
+    const pwCheck = validateStrongPassword(nextPassword);
+    if (!pwCheck.valid) {
+      return res.status(400).json({
+        ok: false,
+        code: pwCheck.code || 'WEAK_PASSWORD',
+        error: pwCheck.error,
+      });
+    }
+
+    try {
+      const userWithHash = await db.getUserByUsername(req.user.username);
+      if (!userWithHash) {
+        return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
+      }
+
+      if (!req.user.mustChangePassword || parsed.data.currentPassword !== undefined) {
+        const currentOk = await verifyPassword(
+          String(parsed.data.currentPassword || ''),
+          userWithHash.passwordHash
+        );
+        if (!currentOk) {
+          return res.status(401).json({
+            ok: false,
+            code: 'INVALID_CURRENT_PASSWORD',
+            error: 'Mật khẩu hiện tại không chính xác.',
+          });
+        }
+      }
+
+      const passwordHash = await hashPassword(nextPassword);
+      const updatedUser = await db.changeUserPassword(req.user.id, passwordHash, {
+        mustChangePassword: false,
+      });
+      if (!updatedUser) {
+        return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
+      }
+
+      const token = signAuthToken(updatedUser, jwtSecret);
+      setAuthCookie(res, token, req);
+
+      await safeAuditLog({
+        actorId: req.user.id,
+        actorUsername: req.user.username,
+        actorRole: req.user.role,
+        action: 'CHANGE_PASSWORD',
+        targetUsername: req.user.username,
+      });
+
+      return res.json({
+        ok: true,
+        token,
+        expiresInSeconds: JWT_EXPIRES_SECONDS,
+        mustChangePassword: false,
+        user: updatedUser,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
   // ==================== COUNSELOR & ADMIN DASHBOARD ====================
-  app.get('/api/counselor/alerts/stream', requireAuth, async (req, res) => {
+  function extractValidCaseCode(raw) {
+    const caseCode = String(raw || '').trim().toUpperCase();
+    return CASE_CODE_REGEX.test(caseCode) ? caseCode : null;
+  }
+
+  function sendInvalidCaseCode(res) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INVALID_CASE_CODE',
+      error: 'Mã hồ sơ không hợp lệ (định dạng chuẩn: CASE-YYYY-XXXXXX).',
+    });
+  }
+
+  app.get('/api/counselor/alerts/stream', requireAuth, requirePasswordChanged, async (req, res) => {
     initSseResponse(res);
     const subscriber = { res, user: req.user };
     alertSubscribers.add(subscriber);
@@ -2453,7 +2970,15 @@ function createApp(options = {}) {
     });
   });
 
-  app.get('/api/counselor/dashboard', requireAuth, async (req, res, next) => {
+  app.get('/api/counselor/templates', requireAuth, requirePasswordChanged, (_req, res) => {
+    res.json({
+      ok: true,
+      templates: QUICK_REPLY_TEMPLATES,
+      allowedTags: ALLOWED_CASE_TAGS,
+    });
+  });
+
+  app.get('/api/counselor/dashboard', requireAuth, requirePasswordChanged, async (req, res, next) => {
     try {
       const rawStatus =
         req.query.status === undefined
@@ -2501,16 +3026,10 @@ function createApp(options = {}) {
   });
 
   async function handleCounselorGetReport(req, res, next) {
-    const tokenId = String(req.params.tokenId || req.params.code || '').trim().toUpperCase();
-    if (!TOKEN_ID_REGEX.test(tokenId)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_TOKEN_ID',
-        error: 'Mã hồ sơ không hợp lệ.',
-      });
-    }
+    const caseCode = extractValidCaseCode(req.params.caseCode || req.params.tokenId || req.params.code);
+    if (!caseCode) return sendInvalidCaseCode(res);
     try {
-      const result = await db.getReportWithMessages(tokenId);
+      const result = await db.getReportByCaseCode(caseCode, { includeMessages: true });
       if (!result) {
         return res.status(404).json({
           ok: false,
@@ -2518,6 +3037,13 @@ function createApp(options = {}) {
           error: 'Không tìm thấy hồ sơ.',
         });
       }
+      await safeAuditLog({
+        actorId: req.user.id,
+        actorUsername: req.user.username,
+        actorRole: req.user.role,
+        action: 'VIEW_CASE',
+        targetCaseCode: caseCode,
+      });
       return res.json({
         ok: true,
         report: result.report,
@@ -2529,18 +3055,22 @@ function createApp(options = {}) {
     }
   }
 
-  app.get('/api/counselor/reports/:tokenId', requireAuth, handleCounselorGetReport);
-  app.get('/api/counselor/tickets/:code', requireAuth, handleCounselorGetReport);
+  app.get(
+    '/api/counselor/reports/:caseCode',
+    requireAuth,
+    requirePasswordChanged,
+    handleCounselorGetReport
+  );
+  app.get(
+    '/api/counselor/tickets/:code',
+    requireAuth,
+    requirePasswordChanged,
+    handleCounselorGetReport
+  );
 
   async function handleCounselorUpdateStatus(req, res, next) {
-    const tokenId = String(req.params.tokenId || req.params.code || '').trim().toUpperCase();
-    if (!TOKEN_ID_REGEX.test(tokenId)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_TOKEN_ID',
-        error: 'Mã hồ sơ không hợp lệ.',
-      });
-    }
+    const caseCode = extractValidCaseCode(req.params.caseCode || req.params.tokenId || req.params.code);
+    if (!caseCode) return sendInvalidCaseCode(res);
 
     const parsed = StatusUpdateSchema.safeParse({
       status: String(req.body?.status || '').trim().toLowerCase(),
@@ -2554,7 +3084,7 @@ function createApp(options = {}) {
     }
 
     try {
-      const updated = await db.updateReportStatus(tokenId, parsed.data.status, req.user.username);
+      const updated = await db.updateReportStatus(caseCode, parsed.data.status, req.user.username);
       if (!updated) {
         return res.status(404).json({
           ok: false,
@@ -2562,8 +3092,16 @@ function createApp(options = {}) {
           error: 'Không tìm thấy hồ sơ.',
         });
       }
+      await safeAuditLog({
+        actorId: req.user.id,
+        actorUsername: req.user.username,
+        actorRole: req.user.role,
+        action: 'UPDATE_STATUS',
+        targetCaseCode: caseCode,
+        metadata: { status: updated.status },
+      });
       broadcastCounselorEvent('status_changed', {
-        tokenId: updated.tokenId,
+        caseCode: updated.caseCode,
         status: updated.status,
       });
       return res.json({ ok: true, report: updated, ticket: updated });
@@ -2572,18 +3110,22 @@ function createApp(options = {}) {
     }
   }
 
-  app.patch('/api/counselor/reports/:tokenId/status', requireAuth, handleCounselorUpdateStatus);
-  app.patch('/api/counselor/tickets/:code/status', requireAuth, handleCounselorUpdateStatus);
+  app.patch(
+    '/api/counselor/reports/:caseCode/status',
+    requireAuth,
+    requirePasswordChanged,
+    handleCounselorUpdateStatus
+  );
+  app.patch(
+    '/api/counselor/tickets/:code/status',
+    requireAuth,
+    requirePasswordChanged,
+    handleCounselorUpdateStatus
+  );
 
   async function handleCounselorPostMessage(req, res, next) {
-    const tokenId = String(req.params.tokenId || req.params.code || '').trim().toUpperCase();
-    if (!TOKEN_ID_REGEX.test(tokenId)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_TOKEN_ID',
-        error: 'Mã hồ sơ không hợp lệ.',
-      });
-    }
+    const caseCode = extractValidCaseCode(req.params.caseCode || req.params.tokenId || req.params.code);
+    if (!caseCode) return sendInvalidCaseCode(res);
 
     const parsed = MessageInputSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -2605,9 +3147,10 @@ function createApp(options = {}) {
 
     try {
       const rolePrefix = req.user.role === 'SUPER_ADMIN' ? 'Tổ trưởng' : 'Tư vấn viên';
-      const added = await db.addMessage(tokenId, 'COUNSELOR', cleanContent, {
+      const added = await db.addMessage(caseCode, 'COUNSELOR', cleanContent, {
         senderLabel: `${req.user.fullName} (${rolePrefix})`,
         counselorUsername: req.user.username,
+        counselorName: req.user.fullName,
       });
       if (!added) {
         return res.status(404).json({
@@ -2617,17 +3160,26 @@ function createApp(options = {}) {
         });
       }
 
+      await safeAuditLog({
+        actorId: req.user.id,
+        actorUsername: req.user.username,
+        actorRole: req.user.role,
+        action: 'COUNSELOR_MESSAGE',
+        targetCaseCode: caseCode,
+      });
       broadcastCounselorEvent('counselor_message', {
-        tokenId,
+        caseCode,
         status: added.status,
         updatedAt: added.updatedAt,
       });
 
       return res.status(201).json({
         ok: true,
+        caseCode,
         message: added.message,
         status: added.status,
         assignedCounselor: added.assignedCounselor,
+        assignedCounselorName: added.assignedCounselorName,
         updatedAt: added.updatedAt,
       });
     } catch (err) {
@@ -2635,115 +3187,480 @@ function createApp(options = {}) {
     }
   }
 
-  app.post('/api/counselor/reports/:tokenId/messages', requireAuth, handleCounselorPostMessage);
-  app.post('/api/counselor/tickets/:code/messages', requireAuth, handleCounselorPostMessage);
+  app.post(
+    '/api/counselor/reports/:caseCode/messages',
+    requireAuth,
+    requirePasswordChanged,
+    handleCounselorPostMessage
+  );
+  app.post(
+    '/api/counselor/tickets/:code/messages',
+    requireAuth,
+    requirePasswordChanged,
+    handleCounselorPostMessage
+  );
 
-  // ==================== SUPER_ADMIN ONLY: QUẢN LÝ TÀI KHOẢN TƯ VẤN VIÊN ====================
-  app.get('/api/admin/users', requireAuth, requireRole('SUPER_ADMIN'), async (_req, res, next) => {
-    try {
-      const users = await db.listUsers();
-      res.json({ ok: true, users });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  app.post('/api/admin/users', requireAuth, requireRole('SUPER_ADMIN'), async (req, res, next) => {
-    const parsed = CreateUserSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({
-        ok: false,
-        code: 'VALIDATION_ERROR',
-        error: parsed.error.issues[0]?.message || 'Thông tin tài khoản không hợp lệ.',
-      });
-    }
-
-    const cleanFullName = sanitizeXssText(parsed.data.fullName).trim();
-    if (cleanFullName.length < 2) {
-      return res.status(400).json({
-        ok: false,
-        code: 'VALIDATION_ERROR',
-        error: 'Họ tên không hợp lệ.',
-      });
-    }
-
-    try {
-      const passwordHash = await hashPassword(parsed.data.password);
-      const user = await db.createUser({
-        username: parsed.data.username,
-        passwordHash,
-        fullName: cleanFullName,
-        role: parsed.data.role,
-        createdBy: req.user.username,
-      });
-      return res.status(201).json({ ok: true, user });
-    } catch (err) {
-      if (err.status) {
-        return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+  app.post(
+    '/api/counselor/reports/:caseCode/claim',
+    requireAuth,
+    requirePasswordChanged,
+    async (req, res, next) => {
+      const caseCode = extractValidCaseCode(req.params.caseCode);
+      if (!caseCode) return sendInvalidCaseCode(res);
+      try {
+        const updated = await db.claimCase(caseCode, {
+          username: req.user.username,
+          fullName: req.user.fullName,
+        });
+        if (!updated) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ.' });
+        }
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'CLAIM_CASE',
+          targetCaseCode: caseCode,
+        });
+        broadcastCounselorEvent('case_updated', {
+          caseCode,
+          assignedCounselor: updated.assignedCounselor,
+          assignedCounselorName: updated.assignedCounselorName,
+          status: updated.status,
+        });
+        return res.json({ ok: true, report: updated, ticket: updated });
+      } catch (err) {
+        if (err.status) {
+          return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+        }
+        return next(err);
       }
-      return next(err);
     }
-  });
+  );
 
-  app.patch('/api/admin/users/:id', requireAuth, requireRole('SUPER_ADMIN'), async (req, res, next) => {
-    const idParsed = ObjectIdParamSchema.safeParse(req.params.id);
-    if (!idParsed.success) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_USER_ID',
-        error: 'ID tài khoản không đúng định dạng.',
-      });
+  app.patch(
+    '/api/counselor/reports/:caseCode/assign',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (req, res, next) => {
+      const caseCode = extractValidCaseCode(req.params.caseCode);
+      if (!caseCode) return sendInvalidCaseCode(res);
+      const parsed = AssignCaseSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: 'Thông tin phân công tư vấn viên không hợp lệ.',
+        });
+      }
+
+      const rawTarget = parsed.data.counselorUsername ?? parsed.data.assignedCounselor ?? null;
+      const targetUsername = rawTarget ? String(rawTarget).trim().toLowerCase() : null;
+
+      try {
+        let counselorName = null;
+        if (targetUsername) {
+          const targetUser = await db.getUserByUsername(targetUsername);
+          if (!targetUser) {
+            return res.status(404).json({
+              ok: false,
+              code: 'COUNSELOR_NOT_FOUND',
+              error: 'Không tìm thấy tài khoản tư vấn viên được phân công.',
+            });
+          }
+          if (!targetUser.isActive) {
+            return res.status(400).json({
+              ok: false,
+              code: 'COUNSELOR_INACTIVE',
+              error: 'Tư vấn viên này đang bị khóa, không thể phân công hồ sơ.',
+            });
+          }
+          counselorName = targetUser.fullName;
+        }
+
+        const updated = await db.assignCase(caseCode, {
+          counselorUsername: targetUsername,
+          counselorName,
+        });
+        if (!updated) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ.' });
+        }
+
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'ASSIGN_CASE',
+          targetCaseCode: caseCode,
+          targetUsername: targetUsername || null,
+        });
+        broadcastCounselorEvent('case_updated', {
+          caseCode,
+          assignedCounselor: updated.assignedCounselor,
+          assignedCounselorName: updated.assignedCounselorName,
+          status: updated.status,
+        });
+        return res.json({ ok: true, report: updated, ticket: updated });
+      } catch (err) {
+        return next(err);
+      }
     }
+  );
 
-    const parsed = UpdateUserSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({
-        ok: false,
-        code: 'VALIDATION_ERROR',
-        error: 'Thông tin cập nhật tài khoản không hợp lệ.',
-      });
+  app.post(
+    '/api/counselor/reports/:caseCode/notes',
+    requireAuth,
+    requirePasswordChanged,
+    async (req, res, next) => {
+      const caseCode = extractValidCaseCode(req.params.caseCode);
+      if (!caseCode) return sendInvalidCaseCode(res);
+      const parsed = InternalNoteSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: parsed.error.issues[0]?.message || 'Nội dung ghi chú nội bộ không hợp lệ.',
+        });
+      }
+      const cleanContent = sanitizeXssText(parsed.data.content).trim();
+      if (!cleanContent) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: 'Nội dung ghi chú nội bộ không hợp lệ.',
+        });
+      }
+
+      try {
+        const result = await db.addInternalNote(caseCode, {
+          authorUsername: req.user.username,
+          authorName: req.user.fullName,
+          authorRole: req.user.role,
+          content: cleanContent,
+        });
+        if (!result) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ.' });
+        }
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'ADD_INTERNAL_NOTE',
+          targetCaseCode: caseCode,
+        });
+        return res.status(201).json({
+          ok: true,
+          note: result.note,
+          internalNotes: result.internalNotes,
+          report: result.report,
+        });
+      } catch (err) {
+        return next(err);
+      }
     }
+  );
 
-    const sanitizedUpdates = { ...parsed.data };
-    if (sanitizedUpdates.fullName !== undefined) {
-      sanitizedUpdates.fullName = sanitizeXssText(sanitizedUpdates.fullName).trim();
-      if (sanitizedUpdates.fullName.length < 2) {
+  app.patch(
+    '/api/counselor/reports/:caseCode/risk',
+    requireAuth,
+    requirePasswordChanged,
+    async (req, res, next) => {
+      const caseCode = extractValidCaseCode(req.params.caseCode);
+      if (!caseCode) return sendInvalidCaseCode(res);
+      const parsed = UpdateRiskSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: parsed.error.issues[0]?.message || 'Thông tin điều chỉnh mức độ rủi ro không hợp lệ.',
+        });
+      }
+      const cleanReason = sanitizeXssText(parsed.data.reason).trim();
+      if (cleanReason.length < 3) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: 'Lý do điều chỉnh mức độ rủi ro phải có ít nhất 3 ký tự.',
+        });
+      }
+
+      try {
+        const updated = await db.updateCaseRiskLevel(caseCode, {
+          riskLevel: parsed.data.riskLevel,
+          reason: cleanReason,
+          changedBy: req.user.username,
+        });
+        if (!updated) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ.' });
+        }
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'CHANGE_RISK_LEVEL',
+          targetCaseCode: caseCode,
+          metadata: { riskLevel: updated.riskLevel, reason: cleanReason },
+        });
+        broadcastCounselorEvent('case_updated', {
+          caseCode,
+          riskLevel: updated.riskLevel,
+          urgentAlert: updated.urgentAlert,
+        });
+        return res.json({ ok: true, report: updated, ticket: updated });
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  app.patch(
+    '/api/counselor/reports/:caseCode/tags',
+    requireAuth,
+    requirePasswordChanged,
+    async (req, res, next) => {
+      const caseCode = extractValidCaseCode(req.params.caseCode);
+      if (!caseCode) return sendInvalidCaseCode(res);
+      const parsed = UpdateTagsSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: 'Danh sách nhãn phân loại không hợp lệ.',
+        });
+      }
+
+      const uniqueTags = Array.from(
+        new Set(parsed.data.tags.map((t) => sanitizeXssText(t).trim()).filter(Boolean))
+      );
+      const invalidTags = uniqueTags.filter((t) => !ALLOWED_CASE_TAGS.includes(t));
+      if (invalidTags.length > 0) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_TAG',
+          error: `Nhãn không thuộc danh mục cho phép: ${invalidTags.join(', ')}`,
+          allowedTags: ALLOWED_CASE_TAGS,
+        });
+      }
+
+      try {
+        const updated = await db.updateCaseTags(caseCode, uniqueTags);
+        if (!updated) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ.' });
+        }
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'UPDATE_TAGS',
+          targetCaseCode: caseCode,
+          metadata: { tags: updated.tags },
+        });
+        return res.json({ ok: true, report: updated, ticket: updated });
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  app.patch(
+    '/api/counselor/reports/:caseCode/lock',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (req, res, next) => {
+      const caseCode = extractValidCaseCode(req.params.caseCode);
+      if (!caseCode) return sendInvalidCaseCode(res);
+      const parsed = SetChatLockSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: 'Thông tin khóa/mở khóa trao đổi không hợp lệ.',
+        });
+      }
+      const cleanReason = sanitizeXssText(parsed.data.reason).trim();
+
+      try {
+        const updated = await db.setCaseChatLock(caseCode, {
+          isChatLocked: parsed.data.isChatLocked,
+          lockedBy: req.user.username,
+          lockedReason: cleanReason,
+        });
+        if (!updated) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy hồ sơ.' });
+        }
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: parsed.data.isChatLocked ? 'LOCK_CASE' : 'UNLOCK_CASE',
+          targetCaseCode: caseCode,
+          metadata: { reason: cleanReason, isChatLocked: Boolean(parsed.data.isChatLocked) },
+        });
+        broadcastCounselorEvent('case_updated', {
+          caseCode,
+          isChatLocked: updated.isChatLocked,
+          lockedBy: updated.lockedBy,
+        });
+        return res.json({ ok: true, report: updated, ticket: updated });
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  // ==================== SUPER_ADMIN ONLY: QUẢN LÝ TÀI KHOẢN & AUDIT LOGS ====================
+  app.get(
+    '/api/admin/users',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (_req, res, next) => {
+      try {
+        const users = await db.listUsers();
+        res.json({ ok: true, users });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/users',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (req, res, next) => {
+      const parsed = CreateUserSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: parsed.error.issues[0]?.message || 'Thông tin tài khoản không hợp lệ.',
+        });
+      }
+
+      const pwCheck = validateStrongPassword(parsed.data.password);
+      if (!pwCheck.valid) {
+        return res.status(400).json({
+          ok: false,
+          code: pwCheck.code || 'WEAK_PASSWORD',
+          error: pwCheck.error,
+        });
+      }
+
+      const cleanFullName = sanitizeXssText(parsed.data.fullName).trim();
+      if (cleanFullName.length < 2) {
         return res.status(400).json({
           ok: false,
           code: 'VALIDATION_ERROR',
           error: 'Họ tên không hợp lệ.',
         });
       }
-    }
 
-    if (String(idParsed.data) === String(req.user.id) && sanitizedUpdates.isActive === false) {
-      return res.status(400).json({
-        ok: false,
-        code: 'SELF_LOCK_FORBIDDEN',
-        error: 'Không thể tự khóa tài khoản đang đăng nhập.',
-      });
+      try {
+        const passwordHash = await hashPassword(parsed.data.password);
+        const user = await db.createUser({
+          username: parsed.data.username,
+          passwordHash,
+          fullName: cleanFullName,
+          role: parsed.data.role,
+          createdBy: req.user.username,
+          mustChangePassword: true,
+        });
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'CREATE_USER',
+          targetUsername: user.username,
+          metadata: { role: user.role },
+        });
+        return res.status(201).json({ ok: true, user });
+      } catch (err) {
+        if (err.status) {
+          return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+        }
+        return next(err);
+      }
     }
+  );
 
-    try {
-      const updated = await db.updateUser(idParsed.data, sanitizedUpdates);
-      if (!updated) {
-        return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
+  app.patch(
+    '/api/admin/users/:id',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (req, res, next) => {
+      const idParsed = ObjectIdParamSchema.safeParse(req.params.id);
+      if (!idParsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_USER_ID',
+          error: 'ID tài khoản không đúng định dạng.',
+        });
       }
-      if (!updated.isActive) {
-        revokeCounselorAlerts(updated.id);
+
+      const parsed = UpdateUserSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: 'Thông tin cập nhật tài khoản không hợp lệ.',
+        });
       }
-      return res.json({ ok: true, user: updated });
-    } catch (err) {
-      if (err.status) {
-        return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+
+      const sanitizedUpdates = { ...parsed.data };
+      if (sanitizedUpdates.fullName !== undefined) {
+        sanitizedUpdates.fullName = sanitizeXssText(sanitizedUpdates.fullName).trim();
+        if (sanitizedUpdates.fullName.length < 2) {
+          return res.status(400).json({
+            ok: false,
+            code: 'VALIDATION_ERROR',
+            error: 'Họ tên không hợp lệ.',
+          });
+        }
       }
-      return next(err);
+
+      if (String(idParsed.data) === String(req.user.id) && sanitizedUpdates.isActive === false) {
+        return res.status(400).json({
+          ok: false,
+          code: 'SELF_LOCK_FORBIDDEN',
+          error: 'Không thể tự khóa tài khoản đang đăng nhập.',
+        });
+      }
+
+      try {
+        const updated = await db.updateUser(idParsed.data, sanitizedUpdates);
+        if (!updated) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
+        }
+        if (!updated.isActive || sanitizedUpdates.role !== undefined) {
+          revokeCounselorAlerts(updated.id);
+        }
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'UPDATE_USER',
+          targetUsername: updated.username,
+          metadata: sanitizedUpdates,
+        });
+        return res.json({ ok: true, user: updated });
+      } catch (err) {
+        if (err.status) {
+          return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+        }
+        return next(err);
+      }
     }
-  });
+  );
 
   app.patch(
     '/api/admin/users/:id/password',
     requireAuth,
+    requirePasswordChanged,
     requireRole('SUPER_ADMIN'),
     async (req, res, next) => {
       const idParsed = ObjectIdParamSchema.safeParse(req.params.id);
@@ -2764,12 +3681,31 @@ function createApp(options = {}) {
         });
       }
 
+      const pwCheck = validateStrongPassword(parsed.data.password);
+      if (!pwCheck.valid) {
+        return res.status(400).json({
+          ok: false,
+          code: pwCheck.code || 'WEAK_PASSWORD',
+          error: pwCheck.error,
+        });
+      }
+
       try {
         const passwordHash = await hashPassword(parsed.data.password);
-        const updated = await db.updateUserPassword(idParsed.data, passwordHash);
+        const updated = await db.updateUserPassword(idParsed.data, passwordHash, {
+          mustChangePassword: true,
+        });
         if (!updated) {
           return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
         }
+        revokeCounselorAlerts(updated.id);
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'RESET_PASSWORD',
+          targetUsername: updated.username,
+        });
         return res.json({ ok: true, user: updated });
       } catch (err) {
         return next(err);
@@ -2777,38 +3713,277 @@ function createApp(options = {}) {
     }
   );
 
-  app.delete('/api/admin/users/:id', requireAuth, requireRole('SUPER_ADMIN'), async (req, res, next) => {
-    const idParsed = ObjectIdParamSchema.safeParse(req.params.id);
-    if (!idParsed.success) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_USER_ID',
-        error: 'ID tài khoản không đúng định dạng.',
-      });
-    }
-
-    if (String(idParsed.data) === String(req.user.id)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'SELF_DELETE_FORBIDDEN',
-        error: 'Không thể tự xóa tài khoản đang đăng nhập.',
-      });
-    }
-
-    try {
-      const deleted = await db.deleteUser(idParsed.data);
-      if (!deleted) {
-        return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
+  app.post(
+    '/api/admin/users/:id/force-logout',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (req, res, next) => {
+      const idParsed = ObjectIdParamSchema.safeParse(req.params.id);
+      if (!idParsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_USER_ID',
+          error: 'ID tài khoản không đúng định dạng.',
+        });
       }
-      revokeCounselorAlerts(deleted.id);
-      return res.json({ ok: true, user: deleted });
-    } catch (err) {
-      if (err.status) {
-        return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+
+      try {
+        const updated = await db.forceLogoutUser(idParsed.data);
+        if (!updated) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
+        }
+        revokeCounselorAlerts(updated.id);
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'FORCE_LOGOUT',
+          targetUsername: updated.username,
+        });
+        return res.json({ ok: true, user: updated });
+      } catch (err) {
+        return next(err);
       }
-      return next(err);
     }
-  });
+  );
+
+  app.delete(
+    '/api/admin/users/:id',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (req, res, next) => {
+      const idParsed = ObjectIdParamSchema.safeParse(req.params.id);
+      if (!idParsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_USER_ID',
+          error: 'ID tài khoản không đúng định dạng.',
+        });
+      }
+
+      if (String(idParsed.data) === String(req.user.id)) {
+        return res.status(400).json({
+          ok: false,
+          code: 'SELF_DELETE_FORBIDDEN',
+          error: 'Không thể tự xóa tài khoản đang đăng nhập.',
+        });
+      }
+
+      try {
+        const deleted = await db.deleteUser(idParsed.data);
+        if (!deleted) {
+          return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Không tìm thấy tài khoản.' });
+        }
+        revokeCounselorAlerts(deleted.id);
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'DELETE_USER',
+          targetUsername: deleted.username,
+        });
+        return res.json({ ok: true, user: deleted });
+      } catch (err) {
+        if (err.status) {
+          return res.status(err.status).json({ ok: false, code: err.code || 'ERROR', error: err.message });
+        }
+        return next(err);
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/audit-logs',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (req, res, next) => {
+      const qParsed = AuditLogsQuerySchema.safeParse({
+        action: typeof req.query.action === 'string' ? req.query.action : undefined,
+        actorUsername: typeof req.query.actorUsername === 'string' ? req.query.actorUsername : undefined,
+        targetCaseCode: typeof req.query.targetCaseCode === 'string' ? req.query.targetCaseCode : undefined,
+        page: req.query.page,
+        limit: req.query.limit,
+      });
+      if (!qParsed.success) {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: 'Tham số truy vấn nhật ký kiểm toán không hợp lệ.',
+        });
+      }
+      try {
+        const data = await db.queryAuditLogs(qParsed.data);
+        return res.json({ ok: true, ...data });
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/system-health',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (_req, res, next) => {
+      try {
+        const [dbOk, analytics] = await Promise.all([db.ping(), db.getExpandedAnalytics()]);
+        const mem = process.memoryUsage();
+        const nativeLoaded = Boolean(nativeCore.isNativeLoaded?.());
+        const guardMeta = getSafeGuardMeta();
+        const poolSummary = apiKeyPool.getPoolStatus();
+        const poolDetails =
+          typeof apiKeyPool.getDetailedPoolStatus === 'function'
+            ? apiKeyPool.getDetailedPoolStatus()
+            : [];
+        const geminiKeys = {
+          ...poolSummary,
+          keys: poolDetails,
+        };
+        return res.json({
+          ok: true,
+          mongodb: {
+            connected: Boolean(dbOk),
+            mode: db.mode || 'mongodb',
+          },
+          db: {
+            ok: Boolean(dbOk),
+            mode: db.mode || 'mongodb',
+          },
+          nativeCore: {
+            loaded: nativeLoaded,
+            engine: nativeLoaded ? 'rust-napi' : 'js-fallback',
+          },
+          ocr: {
+            enabled: Boolean(ocrService?.enabled),
+          },
+          geminiKeys,
+          apiKeyPool: geminiKeys,
+          localGuard: guardMeta,
+          guard: guardMeta,
+          analytics,
+          memory: {
+            rssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+            heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+          },
+          uptimeSeconds: Math.round(process.uptime()),
+          timestamp: new Date().toISOString(),
+        });
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  function escapeCsvCell(value) {
+    const raw = String(value ?? '');
+    const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+
+  app.get(
+    '/api/admin/analytics/export',
+    requireAuth,
+    requirePasswordChanged,
+    requireRole('SUPER_ADMIN'),
+    async (req, res, next) => {
+      const format = String(req.query.format || 'json').trim().toLowerCase();
+      if (format !== 'json' && format !== 'csv') {
+        return res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: 'Định dạng xuất dữ liệu chỉ hỗ trợ json hoặc csv.',
+        });
+      }
+      try {
+        const [analytics, reports] = await Promise.all([
+          db.getExpandedAnalytics(),
+          db.listReportsPrioritized(),
+        ]);
+        const cases = reports.map((r) => ({
+          caseCode: r.caseCode,
+          gradeLevel: r.gradeLevel,
+          riskLevel: r.riskLevel,
+          category: r.category,
+          status: r.status,
+          tags: Array.isArray(r.tags) ? r.tags : [],
+          isDuplicate: Boolean(r.isDuplicate),
+          duplicateOfCaseCode: r.duplicateOfCaseCode || null,
+          authenticityScore: r.authenticityScore ?? 100,
+          suspectedAiOrEdited: Boolean(r.suspectedAiOrEdited),
+          assignedCounselor: r.assignedCounselor || null,
+          createdAt: r.createdAt,
+          firstCounselorReplyAt: r.firstCounselorReplyAt || null,
+          resolvedAt: r.resolvedAt || null,
+        }));
+
+        await safeAuditLog({
+          actorId: req.user.id,
+          actorUsername: req.user.username,
+          actorRole: req.user.role,
+          action: 'EXPORT_REPORT',
+          metadata: { format, exportedCasesCount: cases.length },
+        });
+
+        if (format === 'csv') {
+          const header = [
+            'caseCode',
+            'gradeLevel',
+            'riskLevel',
+            'category',
+            'status',
+            'tags',
+            'isDuplicate',
+            'duplicateOfCaseCode',
+            'authenticityScore',
+            'suspectedAiOrEdited',
+            'assignedCounselor',
+            'createdAt',
+            'firstCounselorReplyAt',
+            'resolvedAt',
+          ];
+          const rows = [
+            header.join(','),
+            ...cases.map((c) =>
+              [
+                c.caseCode,
+                c.gradeLevel,
+                c.riskLevel,
+                c.category,
+                c.status,
+                c.tags.join('|'),
+                c.isDuplicate,
+                c.duplicateOfCaseCode || '',
+                c.authenticityScore,
+                c.suspectedAiOrEdited,
+                c.assignedCounselor || '',
+                c.createdAt || '',
+                c.firstCounselorReplyAt || '',
+                c.resolvedAt || '',
+              ]
+                .map(escapeCsvCell)
+                .join(',')
+            ),
+          ];
+          res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+          res.setHeader('Content-Disposition', 'attachment; filename="safeschool-analytics.csv"');
+          return res.send(`\uFEFF${rows.join('\n')}`);
+        }
+
+        return res.json({
+          ok: true,
+          exportedAt: new Date().toISOString(),
+          analytics,
+          cases,
+        });
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
 
   app.use('/api', (_req, res) => {
     res.status(404).json({
@@ -2862,7 +4037,7 @@ function createApp(options = {}) {
     });
   });
 
-  return { app, db, ocrService, apiKeyPool, localGuard, analyzeCache };
+  return { app, db, ocrService, apiKeyPool, localGuard, lookupLimiter, analyzeCache };
 }
 
 async function startServer() {
@@ -2884,7 +4059,7 @@ async function startServer() {
 
   const rawKeys = process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || '';
   const keyCount = parseGeminiApiKeys(rawKeys).length;
-  const { app, ocrService, localGuard, analyzeCache } = createApp({ db });
+  const { app, ocrService, localGuard, lookupLimiter, analyzeCache } = createApp({ db });
 
   const server = app.listen(PORT, () => {
     console.log(
@@ -2898,6 +4073,7 @@ async function startServer() {
     server.closeAllConnections?.();
     server.close(async () => {
       localGuard?.destroy?.();
+      lookupLimiter?.destroy?.();
       analyzeCache?.destroy?.();
       await ocrService.terminate();
       await db.close();

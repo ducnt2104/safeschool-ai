@@ -2,8 +2,8 @@
   'use strict';
 
   const C = window.SafeSchoolCommon;
-  const STORAGE_MY_TICKETS = 'safeschool_my_tickets';
   const STORAGE_TOUR_DONE = 'safeschool_tour_done_v2';
+  const TOKEN_GROUP_REGEX = /^SS-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}(?:-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}){4,5}$/;
 
   const state = {
     studentTab: 'analyzer',
@@ -12,7 +12,10 @@
     lastImageMeta: null,
     lastReport: null,
     lastAnalysis: null,
+    lastCreatedToken: null,
+    lastCreatedPin: '',
     activeTrackerCode: null,
+    activeTrackerPin: '',
     lastTrackerMessagesSig: '',
     trackerRequestSeq: 0,
     trackerPendingExplicit: 0,
@@ -24,6 +27,93 @@
     breathingTimerId: null,
     trackerPollTimerId: null,
   };
+
+  function purgeLegacyBrowserTraces() {
+    try {
+      localStorage.removeItem('safeschool_my_tickets');
+    } catch {
+      // Ignore storage blocks
+    }
+  }
+
+  function normalizeClientToken(raw) {
+    const cleaned = String(raw || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+    const body = cleaned.startsWith('SS') ? cleaned.slice(2) : cleaned;
+    if (
+      !/^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{20}(?:[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4})?$/.test(body)
+    ) {
+      return null;
+    }
+    const groups = body.match(/.{1,4}/g);
+    const formatted = `SS-${groups.join('-')}`;
+    return TOKEN_GROUP_REGEX.test(formatted) ? formatted : null;
+  }
+
+  function triggerPanicExit() {
+    if (state.analyzeAbortController) {
+      state.analyzeAbortController.abort();
+      state.analyzeAbortController = null;
+    }
+    if (state.chatAbortController) {
+      state.chatAbortController.abort();
+      state.chatAbortController = null;
+    }
+    if (state.trackerPollTimerId) {
+      window.clearInterval(state.trackerPollTimerId);
+      state.trackerPollTimerId = null;
+    }
+    stopBreathingGuide(true);
+
+    for (const el of document.querySelectorAll('input, textarea')) {
+      if (el.type === 'radio') {
+        el.checked = el.value === 'ANONYMOUS';
+      } else if (el.type === 'checkbox') {
+        el.checked = false;
+      } else {
+        el.value = '';
+      }
+    }
+
+    clearAttachedImage();
+
+    state.currentImageDataUrl = null;
+    state.currentImageName = '';
+    state.lastImageMeta = null;
+    state.lastReport = null;
+    state.lastAnalysis = null;
+    state.lastCreatedToken = null;
+    state.lastCreatedPin = '';
+    state.activeTrackerCode = null;
+    state.activeTrackerPin = '';
+    state.lastTrackerMessagesSig = '';
+    state.chatPreviousInteractionId = null;
+    state.chatHistory = [];
+
+    const receiptCodeEl = document.getElementById('receipt-code');
+    if (receiptCodeEl) receiptCodeEl.textContent = '';
+    const receiptQr = document.getElementById('receipt-qr-canvas');
+    if (receiptQr && receiptQr.getContext) {
+      receiptQr.getContext('2d').clearRect(0, 0, receiptQr.width, receiptQr.height);
+    }
+    const trackerList = document.getElementById('student-messages-list');
+    if (trackerList) trackerList.textContent = '';
+    const chatList = document.getElementById('chat-messages');
+    if (chatList) {
+      for (const bubble of chatList.querySelectorAll('.chat-bubble')) bubble.remove();
+    }
+
+    try {
+      sessionStorage.clear();
+    } catch {
+      // Ignore storage blocks
+    }
+    purgeLegacyBrowserTraces();
+
+    window.location.replace('https://www.google.com');
+  }
 
   async function loadServerConfig() {
     try {
@@ -62,10 +152,6 @@
 
     for (const [key, panel] of Object.entries(panels)) {
       if (panel) panel.hidden = key !== tabName;
-    }
-
-    if (tabName === 'tracker') {
-      renderLocalTicketHistory();
     }
 
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -427,55 +513,6 @@
     }
   }
 
-  function saveLocalTicketCode(tokenId, riskLevel) {
-    let list = [];
-    try {
-      list = JSON.parse(localStorage.getItem(STORAGE_MY_TICKETS) || '[]');
-      if (!Array.isArray(list)) list = [];
-    } catch {
-      list = [];
-    }
-    const filtered = list.filter((item) => item.code !== tokenId);
-    filtered.unshift({ code: tokenId, riskLevel, createdAt: new Date().toISOString() });
-    try {
-      localStorage.setItem(STORAGE_MY_TICKETS, JSON.stringify(filtered.slice(0, 12)));
-    } catch {
-      // Ignore storage blocks
-    }
-  }
-
-  function renderLocalTicketHistory() {
-    const box = document.getElementById('local-history-box');
-    const chips = document.getElementById('local-history-chips');
-    let list = [];
-    try {
-      list = JSON.parse(localStorage.getItem(STORAGE_MY_TICKETS) || '[]');
-      if (!Array.isArray(list)) list = [];
-    } catch {
-      list = [];
-    }
-
-    if (list.length === 0) {
-      box.hidden = true;
-      chips.textContent = '';
-      return;
-    }
-
-    chips.textContent = '';
-    for (const item of list) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'history-chip';
-      btn.textContent = item.code;
-      btn.addEventListener('click', () => {
-        document.getElementById('lookup-code').value = item.code;
-        loadTrackerTicket(item.code);
-      });
-      chips.appendChild(btn);
-    }
-    box.hidden = false;
-  }
-
   function renderReportOutcome(payload) {
     const { analysis, report, ocrText, ocrMeta, deduplication, latencyMs, cached, modelUsed } = payload;
     state.lastAnalysis = analysis;
@@ -523,7 +560,9 @@
 
     if (dedupChip) {
       if (deduplication?.isDuplicate) {
-        dedupChip.textContent = `Tái sử dụng kết quả (${deduplication.duplicateOfTokenId || 'Cache'})`;
+        dedupChip.textContent = `Tái sử dụng kết quả (${
+          deduplication.duplicateOfCaseCode || deduplication.duplicateOfTokenId || 'Cache'
+        })`;
         dedupChip.hidden = false;
       } else {
         dedupChip.hidden = true;
@@ -580,14 +619,81 @@
       stepsEl.appendChild(li);
     }
 
-    if (report && report.tokenId) {
-      receiptCodeEl.textContent = report.tokenId;
+    const tokenId = payload.tokenId || report?.tokenId;
+    const caseCode = report?.caseCode || payload.caseCode || '';
+    const caseMetaEl = document.getElementById('receipt-case-meta');
+    const warningEl = document.getElementById('receipt-one-time-warning');
+
+    if (tokenId) {
+      state.lastCreatedToken = tokenId;
+      receiptCodeEl.textContent = tokenId;
+      if (warningEl && payload.oneTimeWarning) {
+        warningEl.textContent = payload.oneTimeWarning;
+      }
+      if (caseMetaEl) {
+        if (caseCode) {
+          caseMetaEl.textContent = `Mã hồ sơ Tổ Tư vấn theo dõi: ${caseCode}${
+            report?.hasPin ? ' · Đã bật bảo vệ mã PIN' : ''
+          }`;
+          caseMetaEl.hidden = false;
+        } else {
+          caseMetaEl.hidden = true;
+        }
+      }
+      const qrCanvas = document.getElementById('receipt-qr-canvas');
+      if (qrCanvas && window.SafeSchoolQR && typeof window.SafeSchoolQR.drawQrToCanvas === 'function') {
+        try {
+          window.SafeSchoolQR.drawQrToCanvas(qrCanvas, tokenId, {
+            size: 144,
+            margin: 3,
+            fg: '#0F172A',
+            bg: '#FFFFFF',
+          });
+        } catch {
+          // Ignore QR render errors
+        }
+      }
       receiptEl.hidden = false;
-      saveLocalTicketCode(report.tokenId, riskLevel);
+    } else {
+      receiptEl.hidden = true;
     }
 
     emptyEl.hidden = true;
     contentEl.hidden = false;
+  }
+
+  function downloadTicketReceiptTxt(code, riskLevel, caseCode = '') {
+    if (!code) return;
+    const riskLabel = (C.RISK_META[riskLevel] && C.RISK_META[riskLevel].label) || 'Đang theo dõi';
+    const content = [
+      'SAFESCHOOL AI — LÁ CHẮN SỐ HỌC ĐƯỜNG',
+      'PHIẾU MÃ TRA CỨU ẨN DANH (CHỈ HIỂN THỊ DUY NHẤT 1 LẦN)',
+      '------------------------------------------------------------',
+      `Token ID bí mật: ${code}`,
+      caseCode ? `Mã hồ sơ nội bộ: ${caseCode}` : null,
+      `Phân loại rủi ro: ${riskLabel}`,
+      `Thời gian tạo: ${C.formatDateTime(new Date().toISOString())}`,
+      '',
+      'LƯU Ý BẢO MẬT:',
+      '- Hệ thống không lưu Token ID gốc trên máy chủ hoặc trình duyệt.',
+      '- Tuyệt đối không chia sẻ Token ID (và mã PIN nếu có) cho người lạ.',
+      '- Dùng Token ID tại mục "Tra cứu & Chat 2 chiều" để nhắn tin cùng Tổ Tư vấn.',
+      '',
+      'Đường dây nóng khẩn cấp 24/7: Tổng đài 111 | Ngày Mai 096 306 1414 | Công an 113',
+    ]
+      .filter((line) => line !== null)
+      .join('\r\n');
+
+    const blob = new Blob([`\uFEFF${content}`], { type: 'text/plain;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `SafeSchool-${code}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    C.showToast(`Đã tải file SafeSchool-${code}.txt.`, 'success');
   }
 
   function downloadTicketReceiptCard(code, riskLevel) {
@@ -610,39 +716,62 @@
 
     ctx.fillStyle = '#2DD4BF';
     ctx.font = 'bold 24px "Be Vietnam Pro", Arial, sans-serif';
-    ctx.fillText('SAFESCHOOL AI — LÁ CHẮN SỐ HỌC ĐƯỜNG', 56, 86);
+    ctx.fillText('SAFESCHOOL AI — LÁ CHẮN SỐ HỌC ĐƯỜNG', 56, 82);
 
     ctx.fillStyle = '#CBD5E1';
-    ctx.font = '500 18px "Be Vietnam Pro", Arial, sans-serif';
-    ctx.fillText('Thẻ Mã Tra Cứu Ẩn Danh (Zero-Identity 100%)', 56, 122);
+    ctx.font = '500 17px "Be Vietnam Pro", Arial, sans-serif';
+    ctx.fillText('Thẻ Mã Tra Cứu Ẩn Danh (Zero-Knowledge · Chỉ hiển thị 1 lần)', 56, 114);
 
     ctx.fillStyle = 'rgba(15, 118, 110, 0.25)';
-    ctx.fillRect(56, 162, 848, 150);
+    ctx.fillRect(56, 152, 624, 154);
     ctx.strokeStyle = '#2DD4BF';
     ctx.lineWidth = 2;
-    ctx.strokeRect(56, 162, 848, 150);
+    ctx.strokeRect(56, 152, 624, 154);
 
     ctx.fillStyle = '#99F6E4';
-    ctx.font = '600 18px "Be Vietnam Pro", Arial, sans-serif';
-    ctx.fillText('TOKEN ID TRA CỨU & CHAT 2 CHIỀU CÙNG TỔ TƯ VẤN:', 84, 204);
+    ctx.font = '600 16px "Be Vietnam Pro", Arial, sans-serif';
+    ctx.fillText('TOKEN ID BÍ MẬT (KHÔNG LƯU TRÊN MÁY CHỦ):', 80, 194);
 
     ctx.fillStyle = '#FFFFFF';
-    ctx.font = 'bold 56px "JetBrains Mono", monospace';
-    ctx.fillText(code, 84, 280);
+    ctx.font = code.length > 28 ? 'bold 23px "JetBrains Mono", monospace' : 'bold 27px "JetBrains Mono", monospace';
+    ctx.fillText(code, 80, 254);
+
+    if (window.SafeSchoolQR && typeof window.SafeSchoolQR.drawQrToCanvas === 'function') {
+      try {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(704, 152, 200, 200);
+        window.SafeSchoolQR.drawQrToCanvas(ctx, code, {
+          x: 704,
+          y: 152,
+          size: 200,
+          margin: 3,
+          fg: '#0F172A',
+          bg: '#FFFFFF',
+        });
+        ctx.fillStyle = '#99F6E4';
+        ctx.font = '600 14px "Be Vietnam Pro", Arial, sans-serif';
+        ctx.fillText('Quét QR để lưu Token ID', 722, 376);
+      } catch {
+        // Fallback without QR
+      }
+    }
 
     const riskLabel = (C.RISK_META[riskLevel] && C.RISK_META[riskLevel].label) || 'Đang theo dõi';
     ctx.fillStyle = '#E2E8F0';
-    ctx.font = '600 20px "Be Vietnam Pro", Arial, sans-serif';
-    ctx.fillText(`Phân loại: ${riskLabel}`, 56, 366);
-    ctx.fillText(`Thời gian: ${C.formatDateTime(new Date().toISOString())}`, 56, 402);
+    ctx.font = '600 19px "Be Vietnam Pro", Arial, sans-serif';
+    ctx.fillText(`Phân loại: ${riskLabel}`, 56, 360);
+    ctx.fillText(`Thời gian: ${C.formatDateTime(new Date().toISOString())}`, 56, 396);
+
+    ctx.fillStyle = '#FCD34D';
+    ctx.font = '600 15px "Be Vietnam Pro", Arial, sans-serif';
+    ctx.fillText('Cất giữ cẩn thận: Mã này chỉ hiển thị DUY NHẤT 1 LẦN và không thể khôi phục nếu mất.', 56, 444);
 
     ctx.fillStyle = '#94A3B8';
-    ctx.font = '500 16px "Be Vietnam Pro", Arial, sans-serif';
-    ctx.fillText('Giữ kín Token ID này để nhắn tin ẩn danh với Thầy/Cô & Trợ lý AI 24/7.', 56, 456);
+    ctx.font = '500 15px "Be Vietnam Pro", Arial, sans-serif';
     ctx.fillText(
       'Team Victer - DNT (Nguyễn Tiến Đức) · Trường THPT Tôn Đức Thắng, xã Tà Lài, Thành phố Đồng Nai',
       56,
-      488
+      484
     );
 
     const dataUrl = canvas.toDataURL('image/png');
@@ -652,13 +781,15 @@
     document.body.appendChild(a);
     a.click();
     a.remove();
-    C.showToast(`Đã tải ảnh thẻ mã ${code}.png về máy.`, 'success');
+    C.showToast(`Đã tải ảnh thẻ mã QR ${code}.png về máy.`, 'success');
   }
 
   function initReportSubmitter() {
     const form = document.getElementById('report-submit-form');
     const textInput = document.getElementById('report-text');
     const noteInput = document.getElementById('student-note');
+    const pinInput = document.getElementById('report-pin');
+    const togglePinBtn = document.getElementById('btn-toggle-report-pin');
     const submitBtn = document.getElementById('btn-analyze-submit');
     const resetBtn = document.getElementById('btn-analyze-reset');
     const loadingEl = document.getElementById('analyze-loading');
@@ -668,12 +799,17 @@
     const instantTitle = document.getElementById('instant-fa-title');
     const instantBody = document.getElementById('instant-fa-body');
 
+    togglePinBtn?.addEventListener('click', () => {
+      if (pinInput) pinInput.type = pinInput.type === 'password' ? 'text' : 'password';
+    });
+
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       C.setInlineAlert(errorEl, '');
 
       const text = textInput.value.trim();
       const studentNote = noteInput.value.trim();
+      const pin = pinInput ? pinInput.value.trim() : '';
       const imageDataUrl = state.currentImageDataUrl;
       const gradeLevel =
         form.querySelector('input[name="grade_level"]:checked')?.value || 'ANONYMOUS';
@@ -685,6 +821,15 @@
           'Vui lòng nhập nội dung sự việc hoặc tải lên ảnh chụp màn hình bằng chứng.'
         );
         textInput.focus();
+        return;
+      }
+
+      if (pin && !/^\d{4,6}$/.test(pin)) {
+        C.setInlineAlert(
+          errorEl,
+          'Mã PIN bảo vệ phải gồm 4 đến 6 chữ số (hoặc để trống nếu không sử dụng PIN).'
+        );
+        pinInput?.focus();
         return;
       }
 
@@ -738,6 +883,7 @@
             text,
             student_note: studentNote,
             imageDataUrl,
+            ...(pin ? { pin } : {}),
             hp_website: hpWebsite,
           },
           (eventName, payload) => {
@@ -767,6 +913,7 @@
         }
 
         updateAnalyzeStage('done', 'Hoàn tất phân tích & đã cấp Mã Tra Cứu Ẩn Danh', 100);
+        state.lastCreatedPin = pin;
         renderReportOutcome(finalPayload);
 
         if (window.innerWidth < 960) {
@@ -776,12 +923,12 @@
           });
         }
 
-        const tokenId = finalPayload.report?.tokenId;
+        const tokenId = finalPayload.tokenId || finalPayload.report?.tokenId;
         if (tokenId) {
-          C.showToast(`Đã tiếp nhận ẩn danh! Mã tra cứu của bạn: ${tokenId}`, 'success');
+          C.showToast(`Đã tiếp nhận ẩn danh! Hãy lưu lại Token ID: ${tokenId}`, 'success');
         }
         C.announceSR(
-          `Đã hoàn tất. ${C.RISK_META[finalPayload.analysis.risk_level]?.label || ''}. Mã hồ sơ ${tokenId || ''}.`
+          `Đã hoàn tất. ${C.RISK_META[finalPayload.analysis.risk_level]?.label || ''}.`
         );
       } catch (err) {
         if (err.name !== 'AbortError') {
@@ -813,10 +960,13 @@
       stopBreathingGuide(true);
       textInput.value = '';
       noteInput.value = '';
+      if (pinInput) pinInput.value = '';
       clearAttachedImage();
       C.setInlineAlert(errorEl, '');
       state.lastAnalysis = null;
       state.lastReport = null;
+      state.lastCreatedToken = null;
+      state.lastCreatedPin = '';
       if (instantBanner) instantBanner.hidden = true;
       document.getElementById('analysis-empty-state').hidden = false;
       document.getElementById('analysis-result-content').hidden = true;
@@ -834,6 +984,11 @@
       }
     });
 
+    document.getElementById('btn-download-txt')?.addEventListener('click', () => {
+      const code = document.getElementById('receipt-code').textContent.trim();
+      downloadTicketReceiptTxt(code, state.lastAnalysis?.risk_level, state.lastReport?.caseCode || '');
+    });
+
     document.getElementById('btn-download-receipt')?.addEventListener('click', () => {
       const code = document.getElementById('receipt-code').textContent.trim();
       downloadTicketReceiptCard(code, state.lastAnalysis?.risk_level);
@@ -841,19 +996,32 @@
 
     document.getElementById('btn-goto-tracker').addEventListener('click', () => {
       const code = document.getElementById('receipt-code').textContent.trim();
+      const pin = state.lastCreatedPin || '';
       switchStudentTab('tracker');
       document.getElementById('lookup-code').value = code;
-      loadTrackerTicket(code);
+      const lookupPinEl = document.getElementById('lookup-pin');
+      if (lookupPinEl) lookupPinEl.value = pin;
+      loadTrackerTicket(code, { pinOverride: pin });
     });
   }
 
   // ==================== TRACKER & 2-WAY ANONYMOUS CHAT ====================
-  async function loadTrackerTicket(rawCode, { silent = false, keepActiveOnError = false } = {}) {
+  async function loadTrackerTicket(
+    rawCode,
+    { silent = false, keepActiveOnError = false, pinOverride = null } = {}
+  ) {
     if (silent && (state.trackerPendingExplicit > 0 || state.trackerSendingMessage)) {
       return false;
     }
 
-    const code = String(rawCode || '').trim().toUpperCase();
+    const code = normalizeClientToken(rawCode);
+    const pinInputEl = document.getElementById('lookup-pin');
+    const pin =
+      pinOverride !== null
+        ? String(pinOverride || '').trim()
+        : pinInputEl
+          ? pinInputEl.value.trim()
+          : state.activeTrackerPin || '';
     const errorEl = document.getElementById('lookup-error');
     const emptyEl = document.getElementById('tracker-empty-state');
     const detailEl = document.getElementById('tracker-detail');
@@ -861,14 +1029,23 @@
     if (!silent) {
       C.setInlineAlert(errorEl, '');
     }
-    if (!/^SH-[A-Z0-9]{6,10}$/.test(code)) {
+    if (!code) {
       if (silent) return false;
       state.trackerRequestSeq += 1;
       state.activeTrackerCode = null;
+      state.activeTrackerPin = '';
       state.lastTrackerMessagesSig = '';
-      C.setInlineAlert(errorEl, 'Vui lòng nhập đúng định dạng Token ID (ví dụ: SH-8F3K2P9A).');
+      C.setInlineAlert(
+        errorEl,
+        'Vui lòng nhập đúng định dạng Token ID (ví dụ: SS-7K9M-2P4X-8Q3W-5V6R-9N2B).'
+      );
       emptyEl.hidden = false;
       detailEl.hidden = true;
+      return false;
+    }
+    if (pin && !/^\d{4,6}$/.test(pin)) {
+      if (silent) return false;
+      C.setInlineAlert(errorEl, 'Mã PIN phải gồm 4 đến 6 chữ số.');
       return false;
     }
 
@@ -878,16 +1055,24 @@
     }
 
     try {
-      const data = await C.apiFetch(`/api/reports/${encodeURIComponent(code)}`);
+      const data = await C.apiFetch('/api/student/lookup', {
+        method: 'POST',
+        body: JSON.stringify({
+          tokenId: code,
+          ...(pin ? { pin } : {}),
+        }),
+      });
       if (reqSeq !== state.trackerRequestSeq) return false;
       if (silent && state.activeTrackerCode !== code) return false;
 
       const report = data.report || data.ticket;
       const messages = data.messages || [];
-      state.activeTrackerCode = report.tokenId;
+      state.activeTrackerCode = code;
+      state.activeTrackerPin = pin;
       C.setInlineAlert(errorEl, '');
 
-      document.getElementById('tracker-ticket-code').textContent = report.tokenId;
+      const displayCode = report.caseCode || 'Hồ sơ ẩn danh';
+      document.getElementById('tracker-ticket-code').textContent = displayCode;
 
       const statusMeta = C.STATUS_META[report.status] || C.STATUS_META.pending;
       const statusBadge = document.getElementById('tracker-status-badge');
@@ -932,11 +1117,19 @@
         evWrap.hidden = true;
       }
 
+      const lockedAlert = document.getElementById('tracker-chat-locked-alert');
+      const replyInputEl = document.getElementById('student-reply-input');
+      const replyBtnEl = document.getElementById('btn-student-reply');
+      const isLocked = Boolean(report.isChatLocked);
+      if (lockedAlert) lockedAlert.hidden = !isLocked;
+      if (replyInputEl) replyInputEl.disabled = isLocked;
+      if (replyBtnEl) replyBtnEl.disabled = isLocked;
+
       emptyEl.hidden = true;
       detailEl.hidden = false;
 
       const msgListEl = document.getElementById('student-messages-list');
-      const nextMsgSig = C.buildMessagesSignature(report.tokenId, messages);
+      const nextMsgSig = C.buildMessagesSignature(report.caseCode || code, messages);
       if (nextMsgSig !== state.lastTrackerMessagesSig) {
         state.lastTrackerMessagesSig = nextMsgSig;
         C.renderMessagesThread(msgListEl, messages, 'STUDENT');
@@ -946,11 +1139,12 @@
     } catch (err) {
       if (reqSeq !== state.trackerRequestSeq) return false;
       if (silent) return false;
-      if (keepActiveOnError && err.status !== 400 && err.status !== 404) {
+      if (keepActiveOnError && err.status !== 400 && err.status !== 401 && err.status !== 403 && err.status !== 404) {
         C.showToast(err.message, 'error');
         return false;
       }
       state.activeTrackerCode = null;
+      state.activeTrackerPin = '';
       state.lastTrackerMessagesSig = '';
       C.setInlineAlert(errorEl, err.message);
       emptyEl.hidden = false;
@@ -967,7 +1161,10 @@
     if (state.trackerPollTimerId) return;
     state.trackerPollTimerId = window.setInterval(() => {
       if (state.studentTab === 'tracker' && state.activeTrackerCode && !document.hidden) {
-        loadTrackerTicket(state.activeTrackerCode, { silent: true });
+        loadTrackerTicket(state.activeTrackerCode, {
+          silent: true,
+          pinOverride: state.activeTrackerPin,
+        });
       }
     }, 12000);
   }
@@ -975,21 +1172,34 @@
   function initTracker() {
     const lookupForm = document.getElementById('lookup-form');
     const lookupInput = document.getElementById('lookup-code');
+    const lookupPinInput = document.getElementById('lookup-pin');
+    const toggleLookupPinBtn = document.getElementById('btn-toggle-lookup-pin');
     const replyForm = document.getElementById('student-reply-form');
     const replyInput = document.getElementById('student-reply-input');
     const replyBtn = document.getElementById('btn-student-reply');
     const askAiCheck = document.getElementById('student-ask-ai-check');
 
+    toggleLookupPinBtn?.addEventListener('click', () => {
+      if (lookupPinInput) {
+        lookupPinInput.type = lookupPinInput.type === 'password' ? 'text' : 'password';
+      }
+    });
+
     C.attachImeSafeEnter(replyInput, replyForm);
 
     lookupForm.addEventListener('submit', (e) => {
       e.preventDefault();
-      loadTrackerTicket(lookupInput.value);
+      loadTrackerTicket(lookupInput.value, {
+        pinOverride: lookupPinInput ? lookupPinInput.value.trim() : '',
+      });
     });
 
     document.getElementById('btn-refresh-tracker').addEventListener('click', async () => {
       if (state.activeTrackerCode) {
-        const ok = await loadTrackerTicket(state.activeTrackerCode, { keepActiveOnError: true });
+        const ok = await loadTrackerTicket(state.activeTrackerCode, {
+          keepActiveOnError: true,
+          pinOverride: state.activeTrackerPin,
+        });
         if (ok) {
           C.showToast('Đã cập nhật trạng thái và tin nhắn mới nhất.', 'default');
         }
@@ -998,16 +1208,6 @@
 
     document.getElementById('btn-tracker-view-image').addEventListener('click', () => {
       C.openLightbox(document.getElementById('tracker-evidence-img').src);
-    });
-
-    document.getElementById('btn-clear-local-history').addEventListener('click', () => {
-      try {
-        localStorage.removeItem(STORAGE_MY_TICKETS);
-      } catch {
-        // Ignore storage blocks
-      }
-      renderLocalTicketHistory();
-      C.showToast('Đã xóa danh sách mã lưu trên trình duyệt này.', 'default');
     });
 
     replyForm.addEventListener('submit', async (e) => {
@@ -1038,12 +1238,19 @@
       listEl.scrollTop = listEl.scrollHeight;
 
       try {
-        await C.apiFetch(`/api/reports/${encodeURIComponent(state.activeTrackerCode)}/messages`, {
+        await C.apiFetch('/api/student/messages', {
           method: 'POST',
-          body: JSON.stringify({ content, askAi }),
+          body: JSON.stringify({
+            tokenId: state.activeTrackerCode,
+            ...(state.activeTrackerPin ? { pin: state.activeTrackerPin } : {}),
+            content,
+            askAi,
+          }),
         });
         replyInput.value = '';
-        await loadTrackerTicket(state.activeTrackerCode);
+        await loadTrackerTicket(state.activeTrackerCode, {
+          pinOverride: state.activeTrackerPin,
+        });
       } catch (err) {
         tempStudentBubble.remove();
         if (tempAiBubble) tempAiBubble.remove();
@@ -1236,8 +1443,8 @@
       tab: 'analyzer',
       title: '3. Tra cứu & Nhắn tin 2 chiều bảo mật',
       description:
-        'Dùng Token ID (SH-XXXXXXXX) để theo dõi tiến độ xử lý, nhận phản hồi từ Thầy/Cô Tổ Tư vấn và trò chuyện thêm cùng Trợ lý AI.',
-      example: 'Nhấn Sao chép nhanh hoặc Tải ảnh thẻ mã (.PNG) để không quên mã hồ sơ.',
+        'Dùng Token ID (SS-XXXX-...) và mã PIN (nếu đặt) để theo dõi tiến độ xử lý, nhận phản hồi từ Thầy/Cô Tổ Tư vấn và trò chuyện cùng Trợ lý AI.',
+      example: 'Nhấn Sao chép, Tải (.TXT) hoặc Tải thẻ QR (.PNG) vì mã chỉ hiện 1 lần duy nhất.',
     },
     {
       targetId: 'tab-handbook',
@@ -1490,7 +1697,25 @@
     }
   }
 
+  function initPanicControls() {
+    const panicBtn = document.getElementById('btn-panic-exit');
+    panicBtn?.addEventListener('click', () => triggerPanicExit());
+
+    let lastEscAt = 0;
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      const now = Date.now();
+      if (lastEscAt > 0 && now - lastEscAt <= 600) {
+        e.preventDefault();
+        triggerPanicExit();
+        return;
+      }
+      lastEscAt = now;
+    });
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
+    purgeLegacyBrowserTraces();
     C.initThemeToggle();
     C.initModernWebFallbacks();
     initNavigation();
@@ -1500,6 +1725,7 @@
     initTracker();
     startTrackerPolling();
     initChat();
+    initPanicControls();
     C.refreshIcons();
     loadServerConfig();
     initSpotlightTour();

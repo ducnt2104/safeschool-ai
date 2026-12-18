@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const sharp = require('sharp');
 const nativeCore = require('./nativeCore');
+const { computeBlindTokenIndex } = require('./cryptoVault');
 
 const DEFAULT_DHASH_THRESHOLD = 6; // <= 6/64 bits (~90.6% visual similarity)
 const DEFAULT_PHASH_THRESHOLD = 8; // <= 8/64 bits DCT pHash similarity
@@ -27,22 +28,36 @@ function normalizeText(rawText) {
     .trim();
 }
 
-function computeContentHash(rawText) {
+function computeContentHash(rawText, pepper = null) {
   const normalized = normalizeText(rawText);
   if (!normalized) return '';
+  if (pepper) {
+    const pepperBuf = Buffer.isBuffer(pepper) ? pepper : Buffer.from(String(pepper), 'utf8');
+    return crypto.createHmac('sha256', pepperBuf).update(normalized, 'utf8').digest('hex');
+  }
   return computeSha256(normalized);
+}
+
+function blindTokens(tokens, pepper) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return [];
+  if (!pepper) return tokens;
+  return tokens.map((t) => computeBlindTokenIndex(t, pepper));
 }
 
 /**
  * Tách từ unigram + bigram từ chuỗi đã chuẩn hóa để tăng độ nhạy phát hiện spam/báo cáo lặp.
+ * Khi truyền options.pepper, băm mù từng shingle bằng HMAC-SHA256 (không lưu từ khóa rõ vào DB).
  */
-function tokenizeText(rawText) {
+function tokenizeText(rawText, options = {}) {
   const normalized = normalizeText(rawText);
   if (!normalized) return [];
   const words = normalized.split(' ').filter(Boolean);
   const tokens = [...words];
   for (let i = 0; i < words.length - 1; i += 1) {
     tokens.push(`${words[i]}_${words[i + 1]}`);
+  }
+  if (options && options.pepper) {
+    return blindTokens(tokens, options.pepper);
   }
   return tokens;
 }
@@ -218,6 +233,7 @@ function findDuplicateImage({ imageHash, imagePerceptualHash, imagePhash, recent
       return {
         reason: 'IMAGE_EXACT',
         similarity: 1,
+        duplicateOfCaseCode: exact.caseCode || exact.duplicateOfCaseCode || null,
         matchedReport: exact,
       };
     }
@@ -261,6 +277,7 @@ function findDuplicateImage({ imageHash, imagePerceptualHash, imagePhash, recent
         distance: bestDist,
         hashType: bestHashType,
         similarity: Number(((64 - bestDist) / 64).toFixed(3)),
+        duplicateOfCaseCode: bestMatch.caseCode || bestMatch.duplicateOfCaseCode || null,
         matchedReport: bestMatch,
       };
     }
@@ -278,6 +295,7 @@ function findDuplicateContent({
   contentTokens,
   studentNote,
   recentReports,
+  pepper,
 }) {
   if (!Array.isArray(recentReports) || recentReports.length === 0) {
     return null;
@@ -286,11 +304,11 @@ function findDuplicateContent({
   const normalized = normalizeText(combinedText);
   if (normalized.length < 10) return null;
 
-  const targetHash = contentHash || computeSha256(normalized);
+  const targetHash = contentHash || computeContentHash(normalized, pepper);
   const targetTokens =
     Array.isArray(contentTokens) && contentTokens.length > 0
       ? contentTokens
-      : tokenizeText(normalized);
+      : tokenizeText(normalized, pepper ? { pepper } : undefined);
 
   const hasStudentNoteConstraint = studentNote !== undefined;
   const targetNoteNorm = hasStudentNoteConstraint ? normalizeText(studentNote) : '';
@@ -306,6 +324,7 @@ function findDuplicateContent({
       return {
         reason: 'TEXT_EXACT',
         similarity: 1,
+        duplicateOfCaseCode: report.caseCode || null,
         matchedReport: report,
       };
     }
@@ -331,7 +350,7 @@ function findDuplicateContent({
     const candidateTokens =
       Array.isArray(report.contentTokens) && report.contentTokens.length > 0
         ? report.contentTokens
-        : tokenizeText(candidateCombined);
+        : tokenizeText(candidateCombined, pepper ? { pepper } : undefined);
     if (candidateTokens.length === 0) continue;
 
     const jaccard = jaccardSimilarity(targetTokens, candidateTokens);
@@ -361,6 +380,7 @@ function findDuplicateContent({
     return {
       reason: 'TEXT_SIMILAR',
       similarity: Number(bestScore.toFixed(3)),
+      duplicateOfCaseCode: bestMatch.caseCode || null,
       matchedReport: bestMatch,
     };
   }
@@ -378,6 +398,7 @@ module.exports = {
   normalizeText,
   computeContentHash,
   computeSimhash64,
+  blindTokens,
   tokenizeText,
   jaccardSimilarity,
   cosineSimilarity,

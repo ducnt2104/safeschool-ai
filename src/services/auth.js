@@ -8,6 +8,27 @@ const AUTH_COOKIE_NAME = 'safeschool_token';
 const JWT_EXPIRES_IN = '12h';
 const JWT_EXPIRES_SECONDS = 12 * 60 * 60;
 const BCRYPT_ROUNDS = 10;
+const STRONG_PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,128}$/;
+
+function validateStrongPassword(pw) {
+  const password = String(pw ?? '');
+  if (password.length < 8 || password.length > 128) {
+    return {
+      valid: false,
+      code: 'WEAK_PASSWORD',
+      error: 'Mật khẩu phải có từ 8 đến 128 ký tự.',
+    };
+  }
+  if (!STRONG_PASSWORD_REGEX.test(password)) {
+    return {
+      valid: false,
+      code: 'WEAK_PASSWORD',
+      error:
+        'Mật khẩu phải có tối thiểu 8 ký tự gồm chữ hoa, chữ thường, chữ số và ký tự đặc biệt.',
+    };
+  }
+  return { valid: true };
+}
 
 function resolveJwtSecret(explicitSecret) {
   const configured = String(explicitSecret || process.env.JWT_SECRET || '').trim();
@@ -37,6 +58,7 @@ function signAuthToken(user, jwtSecret) {
       username: user.username,
       role: user.role,
       fullName: user.fullName,
+      tokenVersion: Number(user.tokenVersion || 0),
     },
     jwtSecret,
     { expiresIn: JWT_EXPIRES_IN }
@@ -226,6 +248,27 @@ function createAuthMiddleware(db, jwtSecret) {
           error: 'Tài khoản của bạn đã bị khóa bởi Tổ trưởng Tổ tư vấn.',
         });
       }
+      if (user.lockedUntil) {
+        const lockedUntilMs = new Date(user.lockedUntil).getTime();
+        const now = Date.now();
+        if (Number.isFinite(lockedUntilMs) && lockedUntilMs > now) {
+          const retryAfterSeconds = Math.max(1, Math.ceil((lockedUntilMs - now) / 1000));
+          res.setHeader('Retry-After', String(retryAfterSeconds));
+          return res.status(423).json({
+            ok: false,
+            code: 'ACCOUNT_TEMP_LOCKED',
+            retryAfterSeconds,
+            error: 'Tài khoản tạm thời bị khóa do nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau.',
+          });
+        }
+      }
+      if (Number(decoded.tokenVersion ?? 0) !== Number(user.tokenVersion ?? 0)) {
+        return res.status(401).json({
+          ok: false,
+          code: 'TOKEN_REVOKED',
+          error: 'Phiên đăng nhập đã bị thu hồi hoặc đăng xuất từ thiết bị khác.',
+        });
+      }
       req.user = user;
       return next();
     } catch (err) {
@@ -250,12 +293,26 @@ function createAuthMiddleware(db, jwtSecret) {
   return {
     requireAuth,
     requireRole,
+    requirePasswordChanged,
   };
+}
+
+function requirePasswordChanged(req, res, next) {
+  if (req.user && req.user.mustChangePassword === true) {
+    return res.status(403).json({
+      ok: false,
+      code: 'MUST_CHANGE_PASSWORD',
+      error: 'Bạn cần đổi mật khẩu lần đầu trước khi tiếp tục sử dụng hệ thống.',
+    });
+  }
+  return next();
 }
 
 module.exports = {
   AUTH_COOKIE_NAME,
   JWT_EXPIRES_SECONDS,
+  STRONG_PASSWORD_REGEX,
+  validateStrongPassword,
   resolveJwtSecret,
   hashPassword,
   verifyPassword,
@@ -266,4 +323,5 @@ module.exports = {
   clearAuthCookie,
   createLoginRateLimiter,
   createAuthMiddleware,
+  requirePasswordChanged,
 };

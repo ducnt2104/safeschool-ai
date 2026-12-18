@@ -667,6 +667,50 @@ function createLocalGuardMiddleware(options = {}) {
     ttlMs: dedupWindowMs,
   });
 
+  const securityStats = {
+    blockedSpam: 0,
+    blockedGibberish: 0,
+    blockedPromptInjection: 0,
+    blockedImageGate: 0,
+    blockedBruteForce: 0,
+    blockedTotal: 0,
+    startedAt: new Date().toISOString(),
+  };
+
+  const CATEGORY_ALIASES = {
+    blockedSpam: 'blockedSpam',
+    spam: 'blockedSpam',
+    blockedGibberish: 'blockedGibberish',
+    gibberish: 'blockedGibberish',
+    blockedPromptInjection: 'blockedPromptInjection',
+    prompt_injection: 'blockedPromptInjection',
+    injection: 'blockedPromptInjection',
+    blockedImageGate: 'blockedImageGate',
+    image_gate: 'blockedImageGate',
+    image: 'blockedImageGate',
+    blockedBruteForce: 'blockedBruteForce',
+    brute_force: 'blockedBruteForce',
+    rate_limit: 'blockedBruteForce',
+    ratelimit: 'blockedBruteForce',
+  };
+
+  function recordBlocked(category, count = 1) {
+    const inc = Number.isFinite(Number(count)) && Number(count) > 0 ? Math.floor(Number(count)) : 1;
+    const key = CATEGORY_ALIASES[String(category || '').trim()];
+    if (key && Object.prototype.hasOwnProperty.call(securityStats, key)) {
+      securityStats[key] += inc;
+    }
+    securityStats.blockedTotal += inc;
+  }
+
+  function getStats() {
+    return {
+      ...securityStats,
+      rateCacheSize: rateCache.size(),
+      dedupCacheSize: dedupCache.size(),
+    };
+  }
+
   function hashSender(req) {
     const rawIp = extractClientIp(req);
     return crypto.createHmac('sha256', ephemeralSalt).update(rawIp).digest('hex');
@@ -694,6 +738,7 @@ function createLocalGuardMiddleware(options = {}) {
       const oldestTs = active[0] || now;
       const retryAfterSeconds = Math.max(1, Math.ceil((oldestTs + windowMs - now) / 1000));
       rateCache.set(bucketKey, active, windowMs);
+      recordBlocked('blockedBruteForce');
       return {
         allowed: false,
         status: 429,
@@ -762,6 +807,7 @@ function createLocalGuardMiddleware(options = {}) {
 
       if (validTimestamps.length >= threshold) {
         dedupCache.set(senderKey, entries, dedupWindowMs);
+        recordBlocked('blockedSpam');
         if (isReportLike) {
           return {
             allowed: false,
@@ -800,6 +846,13 @@ function createLocalGuardMiddleware(options = {}) {
     return { allowed: true };
   }
 
+  function mapSpamCodeToStatCategory(code) {
+    if (code === 'GIBBERISH_SPAM' || code === 'REPEATED_CHARS_SPAM' || code === 'NO_MEANINGFUL_TEXT') {
+      return 'blockedGibberish';
+    }
+    return 'blockedSpam';
+  }
+
   function evaluate({
     req,
     kind = 'chat',
@@ -811,6 +864,7 @@ function createLocalGuardMiddleware(options = {}) {
   } = {}) {
     // 1. Honeypot check
     if (hpValue !== undefined && hpValue !== null && String(hpValue).trim() !== '') {
+      recordBlocked('blockedSpam');
       return {
         allowed: false,
         status: 400,
@@ -833,6 +887,7 @@ function createLocalGuardMiddleware(options = {}) {
     if (primaryText.trim() || !hasImage) {
       const spamRes = detectSpamOrGibberish(primaryText, { hasImage, allowShortReply });
       if (spamRes.blocked) {
+        recordBlocked(mapSpamCodeToStatCategory(spamRes.code));
         return {
           allowed: false,
           status: 400,
@@ -845,6 +900,7 @@ function createLocalGuardMiddleware(options = {}) {
     if (rawText.trim() && rawNote.trim()) {
       const noteSpamRes = detectSpamOrGibberish(rawNote, { hasImage: true, allowShortReply: true });
       if (noteSpamRes.blocked) {
+        recordBlocked(mapSpamCodeToStatCategory(noteSpamRes.code));
         return {
           allowed: false,
           status: 400,
@@ -888,6 +944,101 @@ function createLocalGuardMiddleware(options = {}) {
     evaluate,
     checkRateLimitOnly,
     hashSender,
+    recordBlocked,
+    getStats,
+    destroy,
+  };
+}
+
+/**
+ * Bộ giới hạn tần suất tra cứu Token / PIN ẩn danh (Salted Ephemeral Hash + xoay salt 60 phút trên RAM, 0 IP lưu DB).
+ */
+function createLookupRateLimiter({
+  maxAttempts = 5,
+  windowMs = 15 * 60 * 1000,
+  lockMs = 15 * 60 * 1000,
+  saltRotationMs = 60 * 60 * 1000,
+} = {}) {
+  const safeMax = Math.max(1, Number(maxAttempts) || 5);
+  const safeWindowMs = Math.max(1000, Number(windowMs) || 15 * 60 * 1000);
+  const safeLockMs = Math.max(1000, Number(lockMs) || 15 * 60 * 1000);
+  const safeSaltRotMs = Math.max(1000, Number(saltRotationMs) || 60 * 60 * 1000);
+
+  let ephemeralSalt = crypto.randomBytes(32);
+  const saltTimer = setInterval(() => {
+    ephemeralSalt = crypto.randomBytes(32);
+  }, safeSaltRotMs);
+  if (typeof saltTimer.unref === 'function') {
+    saltTimer.unref();
+  }
+
+  const bucketCache = createLruTtlCache({
+    maxEntries: 5000,
+    ttlMs: Math.max(safeWindowMs, safeLockMs),
+  });
+
+  function hashIp(req) {
+    const rawIp = extractClientIp(req);
+    return crypto.createHmac('sha256', ephemeralSalt).update(rawIp).digest('hex');
+  }
+
+  function checkLimit(req) {
+    const key = hashIp(req);
+    const now = Date.now();
+    const entry = bucketCache.get(key);
+    if (!entry) {
+      return { allowed: true, remaining: safeMax };
+    }
+    if (entry.lockedUntil > now) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000));
+      return { allowed: false, retryAfterSeconds, remaining: 0 };
+    }
+    if (now - entry.firstAttemptAt > safeWindowMs) {
+      bucketCache.delete(key);
+      return { allowed: true, remaining: safeMax };
+    }
+    if (entry.failures >= safeMax) {
+      entry.lockedUntil = now + safeLockMs;
+      bucketCache.set(key, entry, Math.max(safeWindowMs, safeLockMs));
+      const retryAfterSeconds = Math.max(1, Math.ceil(safeLockMs / 1000));
+      return { allowed: false, retryAfterSeconds, remaining: 0 };
+    }
+    return { allowed: true, remaining: Math.max(0, safeMax - entry.failures) };
+  }
+
+  function recordFailure(req) {
+    const key = hashIp(req);
+    const now = Date.now();
+    let entry = bucketCache.get(key);
+    if (!entry || now - entry.firstAttemptAt > safeWindowMs) {
+      entry = { failures: 0, firstAttemptAt: now, lockedUntil: 0 };
+    }
+    entry.failures += 1;
+    if (entry.failures >= safeMax) {
+      entry.lockedUntil = now + safeLockMs;
+    }
+    bucketCache.set(key, entry, Math.max(safeWindowMs, safeLockMs));
+    const locked = entry.lockedUntil > now;
+    return {
+      failures: entry.failures,
+      locked,
+      retryAfterSeconds: locked ? Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)) : 0,
+    };
+  }
+
+  function resetLimit(req) {
+    bucketCache.delete(hashIp(req));
+  }
+
+  function destroy() {
+    clearInterval(saltTimer);
+    bucketCache.destroy();
+  }
+
+  return {
+    checkLimit,
+    recordFailure,
+    resetLimit,
     destroy,
   };
 }
@@ -899,4 +1050,5 @@ module.exports = {
   detectSpamOrGibberish,
   isEmergencyDistress,
   createLocalGuardMiddleware,
+  createLookupRateLimiter,
 };

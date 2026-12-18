@@ -3,16 +3,21 @@ use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+use image::codecs::webp::WebPEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageEncoder, ImageFormat, ImageReader, Limits, RgbImage};
+use image::{
+    DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits, RgbImage,
+};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use sha2::{Digest, Sha256};
 
 const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STRIP_BYTES: usize = 12 * 1024 * 1024;
 const MAX_IMAGE_DIM: u32 = 4096;
 const MAX_IMAGE_PIXELS: u64 = 16_777_216;
 const QUALITY_DOWNSCALE_MAX_W: u32 = 640;
+const CROCKFORD_SAFE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 
 const MSG_INVALID_MAGIC: &str =
     "File ảnh không hợp lệ hoặc bị đổi đuôi giả mạo. Chỉ chấp nhận ảnh chụp màn hình PNG, JPG hoặc WebP thật.";
@@ -224,6 +229,51 @@ fn composite_onto_bg(img: &DynamicImage, bg: [u8; 3]) -> RgbImage {
     out
 }
 
+fn parse_tiff_exif_orientation(tiff: &[u8]) -> u16 {
+    if tiff.len() < 8 {
+        return 1;
+    }
+    let little_endian = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return 1,
+    };
+    let read_u16 = |off: usize| -> u16 {
+        if little_endian {
+            u16::from_le_bytes([tiff[off], tiff[off + 1]])
+        } else {
+            u16::from_be_bytes([tiff[off], tiff[off + 1]])
+        }
+    };
+    let read_u32 = |off: usize| -> u32 {
+        if little_endian {
+            u32::from_le_bytes([tiff[off], tiff[off + 1], tiff[off + 2], tiff[off + 3]])
+        } else {
+            u32::from_be_bytes([tiff[off], tiff[off + 1], tiff[off + 2], tiff[off + 3]])
+        }
+    };
+    if read_u16(2) != 42 {
+        return 1;
+    }
+    let ifd0_off = read_u32(4) as usize;
+    if ifd0_off + 2 <= tiff.len() {
+        let count = read_u16(ifd0_off) as usize;
+        for entry in 0..count.min(128) {
+            let off = ifd0_off + 2 + entry * 12;
+            if off + 12 > tiff.len() {
+                break;
+            }
+            if read_u16(off) == 0x0112 {
+                let val = read_u16(off + 8);
+                if (1..=8).contains(&val) {
+                    return val;
+                }
+            }
+        }
+    }
+    1
+}
+
 /// Parse JPEG EXIF orientation tag (1..=8) safely without allocations.
 fn parse_jpeg_exif_orientation(bytes: &[u8]) -> u16 {
     if bytes.len() < 12 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
@@ -247,52 +297,57 @@ fn parse_jpeg_exif_orientation(bytes: &[u8]) -> u16 {
             break;
         }
         if marker == 0xE1 && seg_len >= 16 && &bytes[i + 4..i + 10] == b"Exif\0\0" {
-            let tiff = &bytes[i + 10..i + 2 + seg_len];
-            if tiff.len() >= 8 {
-                let little_endian = match &tiff[0..2] {
-                    b"II" => true,
-                    b"MM" => false,
-                    _ => return 1,
-                };
-                let read_u16 = |off: usize| -> u16 {
-                    if little_endian {
-                        u16::from_le_bytes([tiff[off], tiff[off + 1]])
-                    } else {
-                        u16::from_be_bytes([tiff[off], tiff[off + 1]])
-                    }
-                };
-                let read_u32 = |off: usize| -> u32 {
-                    if little_endian {
-                        u32::from_le_bytes([tiff[off], tiff[off + 1], tiff[off + 2], tiff[off + 3]])
-                    } else {
-                        u32::from_be_bytes([tiff[off], tiff[off + 1], tiff[off + 2], tiff[off + 3]])
-                    }
-                };
-                if read_u16(2) != 42 {
-                    return 1;
-                }
-                let ifd0_off = read_u32(4) as usize;
-                if ifd0_off + 2 <= tiff.len() {
-                    let count = read_u16(ifd0_off) as usize;
-                    for entry in 0..count.min(128) {
-                        let off = ifd0_off + 2 + entry * 12;
-                        if off + 12 > tiff.len() {
-                            break;
-                        }
-                        let tag = read_u16(off);
-                        if tag == 0x0112 {
-                            let val = read_u16(off + 8);
-                            if (1..=8).contains(&val) {
-                                return val;
-                            }
-                        }
-                    }
-                }
-            }
+            return parse_tiff_exif_orientation(&bytes[i + 10..i + 2 + seg_len]);
         }
         i += 2 + seg_len;
     }
     1
+}
+
+fn parse_webp_exif_orientation(bytes: &[u8]) -> u16 {
+    if bytes.len() < 12 {
+        return 1;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        let data_end = data_start.saturating_add(chunk_len).min(bytes.len());
+        if fourcc == b"EXIF" && data_end > data_start {
+            let chunk = &bytes[data_start..data_end];
+            let tiff = if chunk.len() >= 6 && &chunk[..6] == b"Exif\0\0" {
+                &chunk[6..]
+            } else {
+                chunk
+            };
+            return parse_tiff_exif_orientation(tiff);
+        }
+        pos = data_start.saturating_add(chunk_len + (chunk_len % 2));
+    }
+    1
+}
+
+fn apply_detected_exif_orientation(
+    img: DynamicImage,
+    bytes: &[u8],
+    fmt: DetectedFormat,
+) -> DynamicImage {
+    let orient = match fmt {
+        DetectedFormat::Jpeg => parse_jpeg_exif_orientation(bytes),
+        DetectedFormat::WebP => parse_webp_exif_orientation(bytes),
+        DetectedFormat::Png => 1,
+    };
+    if orient != 1 {
+        apply_exif_orientation(img, orient)
+    } else {
+        img
+    }
 }
 
 fn apply_exif_orientation(img: DynamicImage, orientation: u16) -> DynamicImage {
@@ -792,49 +847,46 @@ fn compute_noise_inconsistency(luma: &[u8], w: usize, h: usize) -> f64 {
     (cv * 40.0).clamp(0.0, 100.0)
 }
 
-fn run_inspect_and_hash(bytes: &[u8], max_bytes: usize) -> InspectImageResult {
-    let byte_length = bytes.len().min(u32::MAX as usize) as u32;
-    let sha256 = compute_sha256_hex(bytes);
+struct DecodeFailure {
+    code: &'static str,
+    message: String,
+    format: Option<String>,
+    width: u32,
+    height: u32,
+}
 
+fn validate_and_decode_image(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> std::result::Result<(DetectedFormat, DynamicImage), DecodeFailure> {
     if bytes.is_empty() {
-        return base_reject_result(
-            sha256,
-            byte_length,
-            None,
-            0,
-            0,
-            "INVALID_IMAGE_MAGIC",
-            MSG_INVALID_MAGIC,
-        );
+        return Err(DecodeFailure {
+            code: "INVALID_IMAGE_MAGIC",
+            message: MSG_INVALID_MAGIC.to_string(),
+            format: None,
+            width: 0,
+            height: 0,
+        });
     }
 
     if bytes.len() > max_bytes {
         let limit_mb = (max_bytes / (1024 * 1024)).max(1);
-        return base_reject_result(
-            sha256,
-            byte_length,
-            None,
-            0,
-            0,
-            "IMAGE_TOO_LARGE",
-            &format!("Kích thước ảnh vượt quá giới hạn {}MB.", limit_mb),
-        );
+        return Err(DecodeFailure {
+            code: "IMAGE_TOO_LARGE",
+            message: format!("Kích thước ảnh vượt quá giới hạn {}MB.", limit_mb),
+            format: None,
+            width: 0,
+            height: 0,
+        });
     }
 
-    let fmt = match detect_magic_format(bytes) {
-        Some(f) => f,
-        None => {
-            return base_reject_result(
-                sha256,
-                byte_length,
-                None,
-                0,
-                0,
-                "INVALID_IMAGE_MAGIC",
-                MSG_INVALID_MAGIC,
-            );
-        }
-    };
+    let fmt = detect_magic_format(bytes).ok_or_else(|| DecodeFailure {
+        code: "INVALID_IMAGE_MAGIC",
+        message: MSG_INVALID_MAGIC.to_string(),
+        format: None,
+        width: 0,
+        height: 0,
+    })?;
     let fmt_str = Some(fmt.as_str().to_string());
 
     // Fast pre-check PNG IHDR dimensions directly so even truncated bomb headers are caught
@@ -845,75 +897,63 @@ fn run_inspect_and_hash(bytes: &[u8], max_bytes: usize) -> InspectImageResult {
             || ihdr_h > MAX_IMAGE_DIM
             || (ihdr_w as u64).saturating_mul(ihdr_h as u64) > MAX_IMAGE_PIXELS
         {
-            return base_reject_result(
-                sha256,
-                byte_length,
-                fmt_str,
-                ihdr_w,
-                ihdr_h,
-                "IMAGE_BOMB_REJECTED",
-                MSG_BOMB_REJECTED,
-            );
+            return Err(DecodeFailure {
+                code: "IMAGE_BOMB_REJECTED",
+                message: MSG_BOMB_REJECTED.to_string(),
+                format: fmt_str,
+                width: ihdr_w,
+                height: ihdr_h,
+            });
         }
     }
 
-    // Pre-decode header dimension check against decompression bombs
     let mut dim_reader = ImageReader::with_format(Cursor::new(bytes), fmt.to_image_format());
     dim_reader.no_limits();
     let (raw_w, raw_h) = match dim_reader.into_dimensions() {
         Ok(dims) => dims,
         Err(image::ImageError::Limits(_)) => {
-            return base_reject_result(
-                sha256,
-                byte_length,
-                fmt_str,
-                0,
-                0,
-                "IMAGE_BOMB_REJECTED",
-                MSG_BOMB_REJECTED,
-            );
+            return Err(DecodeFailure {
+                code: "IMAGE_BOMB_REJECTED",
+                message: MSG_BOMB_REJECTED.to_string(),
+                format: fmt_str,
+                width: 0,
+                height: 0,
+            });
         }
         Err(_) => {
-            return base_reject_result(
-                sha256,
-                byte_length,
-                fmt_str,
-                0,
-                0,
-                "CORRUPTED_IMAGE",
-                MSG_CORRUPTED,
-            );
+            return Err(DecodeFailure {
+                code: "CORRUPTED_IMAGE",
+                message: MSG_CORRUPTED.to_string(),
+                format: fmt_str,
+                width: 0,
+                height: 0,
+            });
         }
     };
 
     if raw_w == 0 || raw_h == 0 {
-        return base_reject_result(
-            sha256,
-            byte_length,
-            fmt_str,
-            raw_w,
-            raw_h,
-            "CORRUPTED_IMAGE",
-            MSG_CORRUPTED,
-        );
+        return Err(DecodeFailure {
+            code: "CORRUPTED_IMAGE",
+            message: MSG_CORRUPTED.to_string(),
+            format: fmt_str,
+            width: raw_w,
+            height: raw_h,
+        });
     }
 
     if raw_w > MAX_IMAGE_DIM
         || raw_h > MAX_IMAGE_DIM
         || (raw_w as u64) * (raw_h as u64) > MAX_IMAGE_PIXELS
     {
-        return base_reject_result(
-            sha256,
-            byte_length,
-            fmt_str,
-            raw_w,
-            raw_h,
-            "IMAGE_BOMB_REJECTED",
-            MSG_BOMB_REJECTED,
-        );
+        return Err(DecodeFailure {
+            code: "IMAGE_BOMB_REJECTED",
+            message: MSG_BOMB_REJECTED.to_string(),
+            format: fmt_str,
+            width: raw_w,
+            height: raw_h,
+        });
     }
 
-    // Decode with strict memory allocation limit (128 MB)
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIM);
     limits.max_image_height = Some(MAX_IMAGE_DIM);
@@ -921,27 +961,36 @@ fn run_inspect_and_hash(bytes: &[u8], max_bytes: usize) -> InspectImageResult {
 
     let mut dec_reader = ImageReader::with_format(Cursor::new(bytes), fmt.to_image_format());
     dec_reader.limits(limits);
-    let mut decoded = match dec_reader.decode() {
-        Ok(img) => img,
-        Err(_) => {
+    let decoded = dec_reader.decode().map_err(|_| DecodeFailure {
+        code: "CORRUPTED_IMAGE",
+        message: MSG_CORRUPTED.to_string(),
+        format: fmt_str,
+        width: raw_w,
+        height: raw_h,
+    })?;
+
+    Ok((fmt, apply_detected_exif_orientation(decoded, bytes, fmt)))
+}
+
+fn run_inspect_and_hash(bytes: &[u8], max_bytes: usize) -> InspectImageResult {
+    let byte_length = bytes.len().min(u32::MAX as usize) as u32;
+    let sha256 = compute_sha256_hex(bytes);
+
+    let (fmt, decoded) = match validate_and_decode_image(bytes, max_bytes) {
+        Ok(v) => v,
+        Err(fail) => {
             return base_reject_result(
                 sha256,
                 byte_length,
-                fmt_str,
-                raw_w,
-                raw_h,
-                "CORRUPTED_IMAGE",
-                MSG_CORRUPTED,
+                fail.format,
+                fail.width,
+                fail.height,
+                fail.code,
+                &fail.message,
             );
         }
     };
-
-    if fmt == DetectedFormat::Jpeg {
-        let orient = parse_jpeg_exif_orientation(bytes);
-        if orient != 1 {
-            decoded = apply_exif_orientation(decoded, orient);
-        }
-    }
+    let fmt_str = Some(fmt.as_str().to_string());
 
     let width = decoded.width();
     let height = decoded.height();
@@ -1106,48 +1155,8 @@ fn run_inspect_and_hash(bytes: &[u8], max_bytes: usize) -> InspectImageResult {
 }
 
 fn run_preprocess_ocr(bytes: &[u8]) -> Result<PreprocessOcrResult> {
-    if bytes.is_empty() {
-        return Err(Error::from_reason(
-            "Buffer ảnh đầu vào cho OCR không hợp lệ.",
-        ));
-    }
-    if bytes.len() > DEFAULT_MAX_BYTES {
-        return Err(Error::from_reason("Ảnh vượt quá giới hạn dung lượng OCR."));
-    }
-    let fmt = detect_magic_format(bytes)
-        .ok_or_else(|| Error::from_reason(MSG_INVALID_MAGIC))?;
-
-    let dim_reader = ImageReader::with_format(Cursor::new(bytes), fmt.to_image_format());
-    let (raw_w, raw_h) = dim_reader
-        .into_dimensions()
-        .map_err(|e| Error::from_reason(format!("Lỗi đọc kích thước ảnh OCR: {}", e)))?;
-
-    if raw_w == 0
-        || raw_h == 0
-        || raw_w > MAX_IMAGE_DIM
-        || raw_h > MAX_IMAGE_DIM
-        || (raw_w as u64) * (raw_h as u64) > MAX_IMAGE_PIXELS
-    {
-        return Err(Error::from_reason(MSG_BOMB_REJECTED));
-    }
-
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIM);
-    limits.max_image_height = Some(MAX_IMAGE_DIM);
-    limits.max_alloc = Some(128 * 1024 * 1024);
-
-    let mut dec_reader = ImageReader::with_format(Cursor::new(bytes), fmt.to_image_format());
-    dec_reader.limits(limits);
-    let mut decoded = dec_reader
-        .decode()
-        .map_err(|e| Error::from_reason(format!("Lỗi giải mã ảnh OCR: {}", e)))?;
-
-    if fmt == DetectedFormat::Jpeg {
-        let orient = parse_jpeg_exif_orientation(bytes);
-        if orient != 1 {
-            decoded = apply_exif_orientation(decoded, orient);
-        }
-    }
+    let (_fmt, decoded) = validate_and_decode_image(bytes, DEFAULT_MAX_BYTES)
+        .map_err(|fail| Error::from_reason(fail.message))?;
 
     // Flatten onto #ffffff first so transparent PNGs with black text compute bright avgLuminance
     // and do NOT falsely trigger darkModeInverted.
@@ -1418,4 +1427,157 @@ pub fn compute_simhash64(text: String) -> String {
         }
     }
     format!("{:016x}", result)
+}
+
+#[napi]
+pub fn generate_secure_token_native(
+    groups: Option<u32>,
+    group_len: Option<u32>,
+) -> Result<String> {
+    let safe_groups = groups.unwrap_or(5).clamp(1, 16) as usize;
+    let safe_len = group_len.unwrap_or(4).clamp(1, 16) as usize;
+    let total_chars = safe_groups * safe_len;
+
+    let mut chars: Vec<u8> = Vec::with_capacity(total_chars);
+    let mut rng_buf = [0u8; 64];
+    while chars.len() < total_chars {
+        getrandom::getrandom(&mut rng_buf)
+            .map_err(|e| Error::from_reason(format!("Lỗi OS CSPRNG: {}", e)))?;
+        for &b in &rng_buf {
+            // 248 = 31 * 8 -> uniform rejection sampling without modulo bias
+            if b < 248 {
+                chars.push(CROCKFORD_SAFE_ALPHABET[(b % 31) as usize]);
+                if chars.len() == total_chars {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut token = String::with_capacity(3 + total_chars + safe_groups.saturating_sub(1));
+    token.push_str("SS-");
+    for (idx, chunk) in chars.chunks(safe_len).enumerate() {
+        if idx > 0 {
+            token.push('-');
+        }
+        let s = std::str::from_utf8(chunk)
+            .map_err(|e| Error::from_reason(format!("Lỗi định dạng token: {}", e)))?;
+        token.push_str(s);
+    }
+    Ok(token)
+}
+
+fn parse_target_format(
+    target_format: Option<&str>,
+    fallback: DetectedFormat,
+) -> Result<DetectedFormat> {
+    match target_format.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(fallback),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "png" | "image/png" => Ok(DetectedFormat::Png),
+            "jpeg" | "jpg" | "image/jpeg" | "image/jpg" => Ok(DetectedFormat::Jpeg),
+            "webp" | "image/webp" => Ok(DetectedFormat::WebP),
+            _ => Err(Error::from_reason(
+                "Định dạng đích không hợp lệ. Chỉ hỗ trợ png, jpeg hoặc webp.",
+            )),
+        },
+    }
+}
+
+fn run_strip_image_metadata(bytes: &[u8], target_format: Option<&str>) -> Result<Vec<u8>> {
+    let (input_fmt, decoded) = validate_and_decode_image(bytes, MAX_STRIP_BYTES)
+        .map_err(|fail| Error::from_reason(fail.message))?;
+    let out_fmt = parse_target_format(target_format, input_fmt)?;
+
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len().min(512 * 1024).max(4096));
+    match out_fmt {
+        DetectedFormat::Png => {
+            let encoder =
+                PngEncoder::new_with_quality(&mut out, CompressionType::Default, PngFilterType::Sub);
+            if decoded.color().has_alpha() {
+                let rgba = decoded.to_rgba8();
+                encoder
+                    .write_image(
+                        rgba.as_raw(),
+                        rgba.width(),
+                        rgba.height(),
+                        ExtendedColorType::Rgba8,
+                    )
+                    .map_err(|e| Error::from_reason(format!("Lỗi nén PNG sạch: {}", e)))?;
+            } else {
+                let rgb = decoded.to_rgb8();
+                encoder
+                    .write_image(
+                        rgb.as_raw(),
+                        rgb.width(),
+                        rgb.height(),
+                        ExtendedColorType::Rgb8,
+                    )
+                    .map_err(|e| Error::from_reason(format!("Lỗi nén PNG sạch: {}", e)))?;
+            }
+        }
+        DetectedFormat::Jpeg => {
+            let rgb = composite_onto_bg(&decoded, [255, 255, 255]);
+            let mut encoder = JpegEncoder::new_with_quality(&mut out, 88);
+            encoder
+                .encode(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
+                .map_err(|e| Error::from_reason(format!("Lỗi nén JPEG sạch: {}", e)))?;
+        }
+        DetectedFormat::WebP => {
+            let encoder = WebPEncoder::new_lossless(&mut out);
+            if decoded.color().has_alpha() {
+                let rgba = decoded.to_rgba8();
+                encoder
+                    .write_image(
+                        rgba.as_raw(),
+                        rgba.width(),
+                        rgba.height(),
+                        ExtendedColorType::Rgba8,
+                    )
+                    .map_err(|e| Error::from_reason(format!("Lỗi nén WebP sạch: {}", e)))?;
+            } else {
+                let rgb = decoded.to_rgb8();
+                encoder
+                    .write_image(
+                        rgb.as_raw(),
+                        rgb.width(),
+                        rgb.height(),
+                        ExtendedColorType::Rgb8,
+                    )
+                    .map_err(|e| Error::from_reason(format!("Lỗi nén WebP sạch: {}", e)))?;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+pub struct StripMetadataTask {
+    data: Vec<u8>,
+    target_format: Option<String>,
+}
+
+#[napi]
+impl Task for StripMetadataTask {
+    type Output = Vec<u8>;
+    type JsValue = Buffer;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        run_strip_image_metadata(&self.data, self.target_format.as_deref())
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(Buffer::from(output))
+    }
+}
+
+#[napi]
+pub fn strip_image_metadata_native(
+    input: Buffer,
+    target_format: Option<String>,
+) -> AsyncTask<StripMetadataTask> {
+    AsyncTask::new(StripMetadataTask {
+        data: input.as_ref().to_vec(),
+        target_format,
+    })
 }

@@ -16,6 +16,12 @@ services:
       # Auto-generated 256-bit secret for signing JWT HttpOnly cookies
       - key: JWT_SECRET
         generateValue: true
+      # Auto-generated 256-bit HMAC pepper for Zero-Knowledge Student Token hashing
+      - key: TOKEN_PEPPER
+        generateValue: true
+      # Auto-generated 256-bit key for AES-256-GCM encryption at rest
+      - key: DATA_ENCRYPTION_KEY
+        generateValue: true
       # Default SUPER_ADMIN bootstrap account (only used when DB has 0 SUPER_ADMIN users)
       - key: DEFAULT_ADMIN_USER
         value: admin

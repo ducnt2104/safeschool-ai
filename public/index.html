@@ -188,7 +188,7 @@
                   </div>
                 </fieldset>
 
-                <div class="form-group form-group-last">
+                <div class="form-group">
                   <label for="student-note">Lời nhắn thêm cho Tổ Tư vấn (tùy chọn)</label>
                   <textarea
                     id="student-note"
@@ -197,6 +197,31 @@
                     maxlength="2000"
                     placeholder="Ví dụ: Em muốn xin lời khuyên cách trao đổi với gia đình hoặc giữ an toàn khi tan học..."
                   ></textarea>
+                </div>
+
+                <div class="form-group form-group-last">
+                  <label for="report-pin">Mã PIN bảo vệ 2 lớp (tùy chọn · 4–6 chữ số)</label>
+                  <span id="report-pin-hint" class="field-hint">
+                    Đặt mã PIN nếu bạn muốn yêu cầu nhập thêm PIN khi tra cứu lại hồ sơ trên máy khác. Để trống nếu không dùng PIN.
+                  </span>
+                  <div class="password-input-wrap">
+                    <input
+                      type="password"
+                      id="report-pin"
+                      name="pin"
+                      class="mono-input"
+                      inputmode="numeric"
+                      pattern="\d{4,6}"
+                      minlength="4"
+                      maxlength="6"
+                      autocomplete="off"
+                      aria-describedby="report-pin-hint"
+                      placeholder="VD: 2468 (tùy chọn 4–6 chữ số)"
+                    >
+                    <button type="button" id="btn-toggle-report-pin" class="btn-icon-toggle" aria-label="Hiện hoặc ẩn mã PIN">
+                      <i data-lucide="eye" aria-hidden="true"></i>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -275,20 +300,37 @@
                   <i data-lucide="check-check" aria-hidden="true"></i>
                   <span>Đã tiếp nhận ẩn danh — Lưu Mã Tra Cứu của bạn</span>
                 </div>
-                <div class="receipt-code-row">
-                  <code id="receipt-code" class="ticket-code-display">SH-00000000</code>
-                  <button type="button" id="btn-copy-code" class="btn btn-primary btn-sm">
-                    <i data-lucide="copy" aria-hidden="true"></i>
-                    <span>Sao chép nhanh</span>
-                  </button>
+                <div class="receipt-security-notice" role="note">
+                  <i data-lucide="shield-alert" aria-hidden="true"></i>
+                  <span id="receipt-one-time-warning">Hệ thống không lưu mã gốc để bảo vệ bạn, hãy cất giữ cẩn thận. Mã này chỉ hiển thị <strong>DUY NHẤT 1 LẦN</strong>.</span>
                 </div>
-                <p class="receipt-instruction">
-                  Dùng mã này tại tab <strong>Tra cứu &amp; Chat 2 chiều</strong> để đọc phản hồi từ Tổ Tư vấn mà không cần lộ danh tính.
-                </p>
+                <div class="receipt-main-grid">
+                  <div class="receipt-code-col">
+                    <div class="receipt-code-row">
+                      <code id="receipt-code" class="ticket-code-display">SS-0000-0000-0000-0000-0000</code>
+                      <button type="button" id="btn-copy-code" class="btn btn-primary btn-sm">
+                        <i data-lucide="copy" aria-hidden="true"></i>
+                        <span>Sao chép nhanh</span>
+                      </button>
+                    </div>
+                    <p id="receipt-case-meta" class="receipt-case-meta" hidden></p>
+                    <p class="receipt-instruction">
+                      Dùng mã này tại tab <strong>Tra cứu &amp; Chat 2 chiều</strong> để đọc phản hồi từ Tổ Tư vấn mà không cần lộ danh tính. Trình duyệt tuyệt đối không lưu lại lịch sử mã.
+                    </p>
+                  </div>
+                  <div class="receipt-qr-box">
+                    <canvas id="receipt-qr-canvas" class="receipt-qr-canvas" width="144" height="144" aria-label="Mã QR chứa Token ID ẩn danh"></canvas>
+                    <span class="receipt-qr-caption">Quét QR lưu nhanh</span>
+                  </div>
+                </div>
                 <div class="receipt-actions-grid">
+                  <button type="button" id="btn-download-txt" class="btn btn-secondary btn-block">
+                    <i data-lucide="file-text" aria-hidden="true"></i>
+                    <span>Tải file (.TXT)</span>
+                  </button>
                   <button type="button" id="btn-download-receipt" class="btn btn-secondary btn-block">
                     <i data-lucide="download" aria-hidden="true"></i>
-                    <span>Tải thẻ mã (.PNG)</span>
+                    <span>Tải thẻ QR (.PNG)</span>
                   </button>
                   <button type="button" id="btn-goto-tracker" class="btn btn-teal-solid btn-block">
                     <i data-lucide="messages-square" aria-hidden="true"></i>
@@ -386,43 +428,58 @@
         <div class="tracker-layout">
           <div class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155] tracker-search-card">
             <h2><i data-lucide="search-check" aria-hidden="true"></i> Tra cứu hồ sơ ẩn danh</h2>
-            <p>Nhập <strong>Token ID</strong> (ví dụ: <code>SH-8F3K2P9A</code>) để theo dõi trạng thái xử lý và trò chuyện cùng Tổ Tư vấn &amp; AI.</p>
+            <p>Nhập <strong>Token ID</strong> (ví dụ: <code>SS-7K9M-2P4X-8Q3W-5V6R-9N2B</code>) để theo dõi trạng thái xử lý và trò chuyện cùng Tổ Tư vấn &amp; AI.</p>
 
             <search>
               <form id="lookup-form" class="lookup-form" novalidate>
                 <div class="form-group">
                   <label for="lookup-code">Mã tra cứu Token ID</label>
-                  <div class="lookup-input-row">
+                  <input
+                    type="text"
+                    id="lookup-code"
+                    name="code"
+                    class="mono-input"
+                    placeholder="VD: SS-7K9M-2P4X-8Q3W-5V6R-9N2B"
+                    maxlength="34"
+                    autocomplete="off"
+                    autocorrect="off"
+                    autocapitalize="characters"
+                    spellcheck="false"
+                    enterkeyhint="search"
+                    required
+                  >
+                </div>
+                <div class="form-group">
+                  <label for="lookup-pin">Mã PIN bảo vệ (nếu có)</label>
+                  <div class="password-input-wrap">
                     <input
-                      type="text"
-                      id="lookup-code"
-                      name="code"
+                      type="password"
+                      id="lookup-pin"
+                      name="pin"
                       class="mono-input"
-                      placeholder="VD: SH-8F3K2P9A"
-                      maxlength="12"
-                      autocorrect="off"
-                      autocapitalize="characters"
-                      spellcheck="false"
-                      enterkeyhint="search"
-                      required
+                      inputmode="numeric"
+                      pattern="\d{4,6}"
+                      maxlength="6"
+                      autocomplete="off"
+                      placeholder="4–6 chữ số (để trống nếu không cài PIN)"
                     >
-                    <button type="submit" id="btn-lookup-submit" class="btn btn-primary">
-                      <i data-lucide="search" aria-hidden="true"></i>
-                      <span>Tra cứu</span>
+                    <button type="button" id="btn-toggle-lookup-pin" class="btn-icon-toggle" aria-label="Hiện hoặc ẩn mã PIN">
+                      <i data-lucide="eye" aria-hidden="true"></i>
                     </button>
                   </div>
                 </div>
+                <button type="submit" id="btn-lookup-submit" class="btn btn-primary btn-block">
+                  <i data-lucide="search" aria-hidden="true"></i>
+                  <span>Tra cứu hồ sơ</span>
+                </button>
               </form>
             </search>
 
             <div id="lookup-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
 
-            <div id="local-history-box" class="local-history-box" hidden>
-              <div class="local-history-head">
-                <span>Mã đã lưu trên máy này:</span>
-                <button type="button" id="btn-clear-local-history" class="btn-link-danger">Xóa lịch sử</button>
-              </div>
-              <div id="local-history-chips" class="chip-row"></div>
+            <div class="zero-trace-note-box">
+              <i data-lucide="shield-check" aria-hidden="true"></i>
+              <span><strong>Zero-Trace:</strong> Trình duyệt không lưu Token ID hay PIN vào lịch sử hoặc cookie. Đóng tab hoặc nhấn <strong>Thoát nhanh (Esc×2)</strong> để xóa sạch dấu vết.</span>
             </div>
           </div>
 
@@ -471,6 +528,10 @@
               </details>
 
               <div class="messages-wrap" id="student-messages-list" aria-live="polite" aria-label="Lịch sử trao đổi 2 chiều ẩn danh"></div>
+
+              <div id="tracker-chat-locked-alert" class="inline-alert inline-alert-info" role="status" hidden>
+                Cuộc trò chuyện này đã được Tổ Tư vấn tạm khóa để bảo vệ an toàn. Bạn vẫn có thể xem lại phản hồi hoặc dùng Trợ lý Sơ cứu 24/7.
+              </div>
 
               <form id="student-reply-form" class="reply-form-stack" novalidate>
                 <label class="ai-assist-toggle">
@@ -624,6 +685,18 @@
     </div>
   </main>
 
+  <!-- Nút Thoát nhanh khẩn cấp (Panic Button · Esc × 2) -->
+  <button
+    type="button"
+    id="btn-panic-exit"
+    class="panic-exit-btn"
+    title="Thoát nhanh khẩn cấp sang Google (hoặc nhấn Esc 2 lần liên tiếp)"
+    aria-label="Thoát nhanh khẩn cấp sang Google (nhấn Esc 2 lần)"
+  >
+    <i data-lucide="shield-off" aria-hidden="true"></i>
+    <span>Thoát nhanh (Esc×2)</span>
+  </button>
+
   <!-- Thanh điều hướng dưới cùng dành cho điện thoại (Mobile-First Bottom Navigation) -->
   <nav class="mobile-bottom-nav" aria-label="Điều hướng nhanh trên điện thoại">
     <button type="button" class="mobile-nav-btn is-active" data-tab="analyzer">
@@ -703,6 +776,7 @@
 
   <script src="/vendor/lucide.min.js" defer></script>
   <script src="/common.js" defer></script>
+  <script src="/qr-offline.js" defer></script>
   <script src="/student.js" defer></script>
 </body>
 </html>

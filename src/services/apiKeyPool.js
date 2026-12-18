@@ -186,6 +186,14 @@ function createApiKeyPool(keysOrRaw, options = {}) {
     throw lastError;
   }
 
+  function maskApiKey(apiKey) {
+    const raw = String(apiKey || '').trim();
+    if (!raw) return '****';
+    if (raw.length <= 4) return '*'.repeat(raw.length);
+    if (raw.length <= 8) return `${raw.slice(0, 2)}...${raw.slice(-2)}`;
+    return `${raw.slice(0, 4)}...${raw.slice(-4)}`;
+  }
+
   function getPoolStatus() {
     const now = Date.now();
     let activeKeys = 0;
@@ -204,6 +212,24 @@ function createApiKeyPool(keysOrRaw, options = {}) {
     };
   }
 
+  function getDetailedPoolStatus() {
+    const now = Date.now();
+    return keys.map((k, idx) => {
+      const until = cooldownUntil.get(k) || 0;
+      const isCoolingDown = until > now;
+      const stat = usageStats.get(k) || { uses: 0, failures: 0, lastError: null };
+      return {
+        index: idx + 1,
+        maskedKey: maskApiKey(k),
+        status: isCoolingDown ? 'cooldown' : 'active',
+        uses: Number(stat.uses || 0),
+        failures: Number(stat.failures || 0),
+        lastError: stat.lastError || null,
+        cooldownRemainingSec: isCoolingDown ? Math.max(1, Math.ceil((until - now) / 1000)) : 0,
+      };
+    });
+  }
+
   return {
     setKeys,
     hasKeys,
@@ -212,6 +238,7 @@ function createApiKeyPool(keysOrRaw, options = {}) {
     clearCooldown,
     executeWithRotation,
     getPoolStatus,
+    getDetailedPoolStatus,
     getKeyCount: () => keys.length,
   };
 }

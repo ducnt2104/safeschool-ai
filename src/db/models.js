@@ -8,31 +8,142 @@ const ALLOWED_RISK_LEVELS = [1, 2, 3];
 const ALLOWED_STATUSES = ['pending', 'in_progress', 'resolved'];
 const ALLOWED_USER_ROLES = ['SUPER_ADMIN', 'COUNSELOR'];
 const ALLOWED_MESSAGE_ROLES = ['STUDENT', 'AI', 'COUNSELOR'];
-const TOKEN_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const TOKEN_ID_REGEX = /^SH-[A-Z0-9]{6,10}$/;
+const CROCKFORD_SAFE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+const TOKEN_ID_REGEX = /^SS-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}(?:-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}){4,5}$/;
+const CASE_CODE_REGEX = /^CASE-\d{4}-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4,8}$/;
+const TOKEN_HASH_REGEX = /^[0-9a-f]{64}$/;
 
-function generateTokenId(length = 8) {
-  const bytes = crypto.randomBytes(length);
-  let suffix = '';
-  for (let i = 0; i < length; i += 1) {
-    suffix += TOKEN_ALPHABET[bytes[i] % TOKEN_ALPHABET.length];
+function randomCrockfordChars(length) {
+  let out = '';
+  const limit = Math.floor(256 / CROCKFORD_SAFE_ALPHABET.length) * CROCKFORD_SAFE_ALPHABET.length; // 248 (uniform)
+  while (out.length < length) {
+    const buf = crypto.randomBytes(Math.max(16, length * 2));
+    for (let i = 0; i < buf.length && out.length < length; i += 1) {
+      if (buf[i] < limit) {
+        out += CROCKFORD_SAFE_ALPHABET[buf[i] % CROCKFORD_SAFE_ALPHABET.length];
+      }
+    }
   }
-  return `SH-${suffix}`;
+  return out;
 }
+
+function generateTokenId(groups = 5, groupLen = 4) {
+  const raw = randomCrockfordChars(groups * groupLen);
+  const parts = [];
+  for (let i = 0; i < groups; i += 1) {
+    parts.push(raw.slice(i * groupLen, (i + 1) * groupLen));
+  }
+  return `SS-${parts.join('-')}`;
+}
+
+function generateCaseCode(year = new Date().getUTCFullYear()) {
+  return `CASE-${Number(year)}-${randomCrockfordChars(6)}`;
+}
+
+const internalNoteSchema = new mongoose.Schema(
+  {
+    authorUsername: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 64,
+    },
+    authorName: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 120,
+    },
+    authorRole: {
+      type: String,
+      enum: ALLOWED_USER_ROLES,
+      required: true,
+    },
+    content: {
+      type: String,
+      required: true,
+      trim: true,
+      minlength: 1,
+      maxlength: 12000,
+    },
+    createdAt: {
+      type: Date,
+      default: Date.now,
+    },
+  },
+  {
+    _id: true,
+    versionKey: false,
+  }
+);
+
+const riskHistoryEntrySchema = new mongoose.Schema(
+  {
+    fromLevel: {
+      type: Number,
+      enum: ALLOWED_RISK_LEVELS,
+      required: true,
+    },
+    toLevel: {
+      type: Number,
+      enum: ALLOWED_RISK_LEVELS,
+      required: true,
+    },
+    reason: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 600,
+    },
+    changedBy: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 64,
+    },
+    changedAt: {
+      type: Date,
+      default: Date.now,
+    },
+  },
+  {
+    _id: true,
+    versionKey: false,
+  }
+);
 
 /**
  * Collection: reports
- * Tuyệt đối KHÔNG lưu IP, User-Agent, họ tên thật, SĐT hay bất kỳ dữ liệu định danh học sinh nào (Zero-Identity).
+ * Zero-Knowledge & Zero-Identity:
+ * - TUYỆT ĐỐI KHÔNG lưu plaintext tokenId, IP, User-Agent, họ tên thật hay SĐT.
+ * - Lưu caseCode (CASE-YYYY-XXXXXX) cho Tổ tư vấn và tokenHash (64-hex HMAC-SHA256) cho tra cứu ẩn danh.
+ * - Các trường nội dung nhạy cảm được mã hóa AES-256-GCM trước khi lưu.
  */
 const reportSchema = new mongoose.Schema(
   {
-    tokenId: {
+    caseCode: {
       type: String,
       required: true,
       unique: true,
       uppercase: true,
       trim: true,
-      match: TOKEN_ID_REGEX,
+      match: CASE_CODE_REGEX,
+    },
+    tokenHash: {
+      type: String,
+      required: true,
+      unique: true,
+      lowercase: true,
+      trim: true,
+      match: TOKEN_HASH_REGEX,
+    },
+    pinHash: {
+      type: String,
+      default: null,
+    },
+    hasPin: {
+      type: Boolean,
+      default: false,
     },
     gradeLevel: {
       type: String,
@@ -42,17 +153,17 @@ const reportSchema = new mongoose.Schema(
     textContent: {
       type: String,
       default: '',
-      maxlength: 6000,
+      maxlength: 32000,
     },
     ocrText: {
       type: String,
       default: '',
-      maxlength: 12000,
+      maxlength: 64000,
     },
     studentNote: {
       type: String,
       default: '',
-      maxlength: 2000,
+      maxlength: 12000,
     },
     evidenceImage: {
       type: String,
@@ -102,9 +213,11 @@ const reportSchema = new mongoose.Schema(
       default: false,
       index: true,
     },
-    duplicateOfTokenId: {
+    duplicateOfCaseCode: {
       type: String,
       default: null,
+      uppercase: true,
+      trim: true,
     },
     duplicateReason: {
       type: String,
@@ -136,26 +249,46 @@ const reportSchema = new mongoose.Schema(
     evidenceExcerpt: {
       type: String,
       default: '',
-      maxlength: 600,
+      maxlength: 4000,
     },
     detectedSignals: {
       type: String,
       default: '',
-      maxlength: 2000,
+      maxlength: 12000,
     },
     legalPsychImpact: {
       type: String,
       default: '',
-      maxlength: 1200,
+      maxlength: 8000,
     },
     psychologicalFirstAid: {
       type: String,
       default: '',
-      maxlength: 2500,
+      maxlength: 16000,
     },
     actionableSteps: {
       type: [String],
       default: [],
+    },
+    tags: {
+      type: [String],
+      default: [],
+      index: true,
+    },
+    isChatLocked: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    lockedBy: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    lockedReason: {
+      type: String,
+      default: '',
+      maxlength: 500,
     },
     status: {
       type: String,
@@ -167,6 +300,32 @@ const reportSchema = new mongoose.Schema(
       type: String,
       default: null,
       trim: true,
+      index: true,
+    },
+    assignedCounselorName: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    assignedAt: {
+      type: Date,
+      default: null,
+    },
+    firstCounselorReplyAt: {
+      type: Date,
+      default: null,
+    },
+    resolvedAt: {
+      type: Date,
+      default: null,
+    },
+    internalNotes: {
+      type: [internalNoteSchema],
+      default: [],
+    },
+    riskHistory: {
+      type: [riskHistoryEntrySchema],
+      default: [],
     },
   },
   {
@@ -183,17 +342,18 @@ reportSchema.index({ createdAt: -1 });
 
 /**
  * Collection: messages
- * Lịch sử chat 2 chiều ẩn danh gắn với tokenId (STUDENT | AI | COUNSELOR).
+ * Lịch sử chat 2 chiều ẩn danh gắn với caseCode (STUDENT | AI | COUNSELOR).
+ * Nội dung content được mã hóa AES-256-GCM với AAD = caseCode.
  */
 const messageSchema = new mongoose.Schema(
   {
-    tokenId: {
+    caseCode: {
       type: String,
       required: true,
       uppercase: true,
       trim: true,
       index: true,
-      match: TOKEN_ID_REGEX,
+      match: CASE_CODE_REGEX,
     },
     senderRole: {
       type: String,
@@ -210,7 +370,7 @@ const messageSchema = new mongoose.Schema(
       required: true,
       trim: true,
       minlength: 1,
-      maxlength: 4000,
+      maxlength: 16000,
     },
   },
   {
@@ -221,7 +381,7 @@ const messageSchema = new mongoose.Schema(
   }
 );
 
-messageSchema.index({ tokenId: 1, createdAt: 1 });
+messageSchema.index({ caseCode: 1, createdAt: 1 });
 
 /**
  * Collection: users
@@ -262,6 +422,22 @@ const userSchema = new mongoose.Schema(
       default: true,
       index: true,
     },
+    tokenVersion: {
+      type: Number,
+      default: 0,
+    },
+    mustChangePassword: {
+      type: Boolean,
+      default: false,
+    },
+    failedLoginAttempts: {
+      type: Number,
+      default: 0,
+    },
+    lockedUntil: {
+      type: Date,
+      default: null,
+    },
     createdBy: {
       type: String,
       default: 'SYSTEM',
@@ -280,9 +456,102 @@ const userSchema = new mongoose.Schema(
   }
 );
 
+/**
+ * Collection: audit_logs (BẤT BIẾN / APPEND-ONLY)
+ * Chặn mọi thao tác chỉnh sửa hoặc xóa từ tầng Mongoose hook.
+ */
+const auditLogSchema = new mongoose.Schema(
+  {
+    actorId: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    actorUsername: {
+      type: String,
+      default: 'SYSTEM',
+      trim: true,
+      index: true,
+    },
+    actorRole: {
+      type: String,
+      default: 'SYSTEM',
+      trim: true,
+    },
+    action: {
+      type: String,
+      required: true,
+      uppercase: true,
+      trim: true,
+      index: true,
+    },
+    targetCaseCode: {
+      type: String,
+      default: null,
+      uppercase: true,
+      trim: true,
+      index: true,
+    },
+    targetUsername: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    metadata: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {},
+    },
+    createdAt: {
+      type: Date,
+      default: Date.now,
+      index: true,
+    },
+  },
+  {
+    collection: 'audit_logs',
+    timestamps: false,
+    strict: true,
+    versionKey: false,
+  }
+);
+
+auditLogSchema.index({ createdAt: -1 });
+auditLogSchema.index({ action: 1, createdAt: -1 });
+
+function throwImmutableAuditError() {
+  const err = new Error('Nhật ký kiểm toán (audit_logs) là bất biến, không được phép sửa hoặc xóa.');
+  err.status = 403;
+  err.code = 'AUDIT_LOG_IMMUTABLE';
+  throw err;
+}
+
+for (const hookName of [
+  'updateOne',
+  'updateMany',
+  'findOneAndUpdate',
+  'findByIdAndUpdate',
+  'replaceOne',
+  'deleteOne',
+  'deleteMany',
+  'findOneAndDelete',
+  'findOneAndRemove',
+  'findByIdAndDelete',
+]) {
+  auditLogSchema.pre(hookName, { document: true, query: true }, function preImmutableAudit() {
+    throwImmutableAuditError();
+  });
+}
+
+auditLogSchema.pre('save', function preSaveImmutableAudit() {
+  if (!this.isNew) {
+    throwImmutableAuditError();
+  }
+});
+
 const ReportModel = mongoose.models.Report || mongoose.model('Report', reportSchema);
 const MessageModel = mongoose.models.Message || mongoose.model('Message', messageSchema);
 const UserModel = mongoose.models.User || mongoose.model('User', userSchema);
+const AuditLogModel = mongoose.models.AuditLog || mongoose.model('AuditLog', auditLogSchema);
 
 module.exports = {
   ALLOWED_GRADES,
@@ -290,9 +559,14 @@ module.exports = {
   ALLOWED_STATUSES,
   ALLOWED_USER_ROLES,
   ALLOWED_MESSAGE_ROLES,
+  CROCKFORD_SAFE_ALPHABET,
   TOKEN_ID_REGEX,
+  CASE_CODE_REGEX,
+  TOKEN_HASH_REGEX,
   generateTokenId,
+  generateCaseCode,
   ReportModel,
   MessageModel,
   UserModel,
+  AuditLogModel,
 };

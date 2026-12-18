@@ -25,7 +25,9 @@ function isNativeLoaded() {
       typeof nativeBinding.inspectAndHashImage === 'function' &&
       typeof nativeBinding.preprocessImageForOcr === 'function' &&
       typeof nativeBinding.hammingDistanceHex === 'function' &&
-      typeof nativeBinding.computeSimhash64 === 'function'
+      typeof nativeBinding.computeSimhash64 === 'function' &&
+      typeof nativeBinding.generateSecureTokenNative === 'function' &&
+      typeof nativeBinding.stripImageMetadataNative === 'function'
   );
 }
 

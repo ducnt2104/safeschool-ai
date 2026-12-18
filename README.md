@@ -1,36 +1,37 @@
-# SafeSchool AI — Lá chắn Số Học đường (Rust Native Core + Anti-Spam & AppSec Hardened)
+# SafeSchool AI — Lá chắn Số Học đường (Rust Native Core + Zero-Knowledge Anonymity & Admin Governance)
 
-Nền tảng web Full-Stack hỗ trợ **phát hiện sớm bắt nạt trực tuyến**, **kiểm định chất lượng & giám định ảnh cục bộ bằng Rust N-API**, **Local OCR tiết kiệm Token AI**, **sơ cứu tâm lý 24/7 tức thì (0s)**, **tường lửa chống Prompt Injection 3 lớp** và **tư vấn học đường ẩn danh 2 chiều** dành cho học sinh THPT — phát triển bởi **Team Victer - DNT (Nguyễn Tiến Đức - Trường THPT Tôn Đức Thắng, xã Tà Lài, Thành phố Đồng Nai)**.
+Nền tảng web Full-Stack hỗ trợ **phát hiện sớm bắt nạt trực tuyến**, **kiểm định chất lượng & xóa siêu dữ liệu ảnh bằng Rust N-API**, **mã tra cứu ẩn danh Zero-Knowledge 100-bit + mã hóa AES-256-GCM tại DB**, **Local OCR tiết kiệm Token AI**, **sơ cứu tâm lý 24/7 tức thì (0s)**, **tường lửa chống Prompt Injection 3 lớp** và **quản trị ca tư vấn học đường RBAC + Audit Log bất biến** dành cho học sinh THPT — phát triển bởi **Team Victer - DNT (Nguyễn Tiến Đức - Trường THPT Tôn Đức Thắng, xã Tà Lài, Thành phố Đồng Nai)**.
 
 ---
 
-## Kiến trúc Bảo mật & Hiệu năng Toàn diện
+## Kiến trúc Bảo mật, Ẩn danh & Quản trị Toàn diện
 
 ### 1. Rust Native Core (`native_core/` + `src/services/nativeCore.js`)
-Module N-API viết bằng Rust (`napi` v2, `image` v0.25, `sha2`, `hex`) biên dịch thành `native_core/safeschool_native.node`, chạy bất đồng bộ với **Concurrency Semaphore** (`NATIVE_CONCURRENCY_LIMIT`, mặc định `2`) giúp tối ưu RAM trên môi trường container 512MB và tự động fallback an toàn sang Sharp/JS nếu chưa có binary native:
-- **Magic Bytes Gate:** Chỉ chấp nhận ảnh thật JPEG (`FF D8 FF`), PNG (`89 50 4E 47 0D 0A 1A 0A`) và WebP (`RIFF....WEBP`); chặn ngay các file `.txt`/`.html`/`.exe` bị đổi đuôi giả mạo (`INVALID_IMAGE_MAGIC`).
-- **Decompression Bomb Protection:** Kiểm tra kích thước header (`ImageReader::into_dimensions`) trước khi giải mã pixel; từ chối ảnh vượt quá `4096×4096` hoặc `16.77 MP` (`IMAGE_BOMB_REJECTED`) và ảnh hỏng (`CORRUPTED_IMAGE`).
-- **Image Quality Gate:** Chặn ảnh quá nhỏ `< 24×24` (`IMAGE_TOO_SMALL`), ảnh tối đen/trắng xóa/phẳng thiếu tương phản (`IMAGE_BLANK_OR_DARK`), ảnh mờ theo Laplacian Variance & Edge P95 (`IMAGE_TOO_BLURRY`), và nhiễu ngẫu nhiên thuần túy (`IMAGE_NOISE_GARBAGE`) trước khi chạy OCR hay gọi Cloud AI (**0 Cloud AI calls**).
-- **Local AI/Edited Image Forensics:** Quét metadata (`tEXt`/`iTXt`/`zTXt`, EXIF/XMP/C2PA) tìm dấu vết *Stable Diffusion, ComfyUI, Midjourney, DALL-E, Photoshop, Canva...*, kết hợp xấp xỉ **Error Level Analysis (ELA Q=90)** và kiểm tra độ đồng nhất nhiễu lưới 4×4 để tính `authenticityScore` (0–100) và `suspectedAiOrEdited`. **Không tự ý xóa bằng chứng** — hồ sơ vẫn được lưu và gắn cờ cảnh báo rõ ràng trên Dashboard Tư vấn viên.
-- **Fast Hashing & OCR Preprocessing:** Tính `SHA-256`, `dHash` 64-bit, `pHash` 64-bit (DCT 32×32), `SimHash` 64-bit cho văn bản, và tiền xử lý ảnh OCR (tự nhận diện nền Dark Mode để đảo màu thông minh nhưng giữ nguyên ảnh nền trong suốt RGBA).
+Module N-API viết bằng Rust (`napi` v2, `image` v0.25, `getrandom` v0.2, `sha2`, `hex`) biên dịch thành `native_core/safeschool_native.node`, chạy bất đồng bộ với **Concurrency Semaphore** (`NATIVE_CONCURRENCY_LIMIT`, mặc định `2`) và fallback an toàn sang Node/Sharp:
+- **Magic Bytes & Decompression Bomb Gate:** Chỉ chấp nhận ảnh thật JPEG (`FF D8 FF`), PNG (`89 50 4E 47 0D 0A 1A 0A`) và WebP (`RIFF....WEBP`); kiểm tra kích thước header (`ImageReader::into_dimensions`) trước decode (tối đa `4096×4096` / `16.77 MP`), chặn ảnh đổi đuôi giả mạo (`INVALID_IMAGE_MAGIC`), ảnh vượt ngưỡng (`IMAGE_BOMB_REJECTED`) và ảnh hỏng (`CORRUPTED_IMAGE`).
+- **Image Quality Gate:** Chặn ảnh quá nhỏ `< 24×24`, ảnh tối đen/trắng xóa/phẳng (`IMAGE_BLANK_OR_DARK`), ảnh mờ theo Laplacian Variance & Edge P95 (`IMAGE_TOO_BLURRY`) và nhiễu tĩnh ngẫu nhiên (`IMAGE_NOISE_GARBAGE`) với **0 Cloud AI calls**.
+- **Local AI/Edited Forensics & EXIF Metadata Stripping:**
+  - Phân tích metadata (`tEXt`/`iTXt`/`zTXt`, EXIF/XMP/C2PA), xấp xỉ ELA Q=90 và độ đồng nhất nhiễu 4×4 để tính `authenticityScore` (0–100) & `suspectedAiOrEdited` (không tự xóa bằng chứng).
+  - Ngay sau bước forensics & OCR, `strip_image_metadata_native` (Rust `AsyncTask`) giữ đúng hướng xoay EXIF rồi tái mã hóa ảnh hoàn toàn mới chứa **0% EXIF, GPS, Make/Model, XMP, IPTC, `tEXt`/`iTXt`/`zTXt` hay thumbnail ẩn** trước khi mã hóa lưu trữ.
+- **100-bit OS CSPRNG Token & Hashing:** `generate_secure_token_native` sử dụng `getrandom` với rejection sampling đồng đều (không modulo bias) tạo mã Crockford-safe Base32 (`23456789ABCDEFGHJKMNPQRSTUVWXYZ`, loại bỏ `0, O, 1, I, L`); hỗ trợ `SHA-256`, `dHash`, `pHash` DCT 64-bit, `SimHash` 64-bit và đảo nền Dark Mode OCR thông minh.
 
-### 2. Multi-Layer Anti-Spam & Local Guard (`src/services/localGuard.js` + `src/services/lruCache.js`)
-- **Privacy-Preserving Sliding Window Rate Limiter:** Dùng CSPRNG 32-byte salt tự xoay vòng mỗi 60 phút để băm `HMAC-SHA256(salt, clientIp)` hoàn toàn trên RAM; **tuyệt đối không lưu IP vào MongoDB hay log**. Chặn flood bằng HTTP `429` kèm header `Retry-After`.
-- **Hidden Honeypot (`hp_website`):** Trường bẫy ẩn `.hp-trap-field` trong form báo cáo và chat; bot tự điền sẽ bị chặn ngay với `400 BOT_DETECTED`.
-- **Gibberish & Scam Filter (`detectSpamOrGibberish`):** Chặn văn bản rác (`< 8` ký tự khi không có ảnh, ký tự lặp `aaaaaaa`, bàn phím vô nghĩa `asdfghjkl`, chỉ toàn emoji, link lừa đảo/cá cược) với **0 Cloud AI calls**, nhưng vẫn có danh sách ngoại lệ cho cụm từ cầu cứu khẩn cấp (vd: *"cứu em"*, *"tự tử"*).
-- **Local LRU TTL Cache & Deduplication:** Kết hợp `SHA-256`, `dHash`, `pHash`, `SimHash` 64-bit và `Jaccard / Cosine Similarity` để chặn gửi lặp liên tiếp và tái sử dụng phân tích hợp lệ.
+### 2. Kiến trúc Ẩn danh Zero-Knowledge & Mã hóa AES-256-GCM (`src/services/cryptoVault.js`)
+- **Tách biệt hoàn toàn Mã Học sinh (`tokenId`) & Mã Hồ sơ Quản trị (`caseCode`):**
+  - Học sinh nhận mã `SS-XXXX-XXXX-XXXX-XXXX-XXXX` (20 ký tự ngẫu nhiên ~100-bit entropy) **DUY NHẤT 1 LẦN** khi gửi báo cáo (kèm nút tải phiếu `.TXT` và thẻ `.PNG` có **QR Code offline** tạo bởi `public/qr-offline.js`).
+  - Database chỉ lưu `tokenHash = HMAC-SHA256(TOKEN_PEPPER, canonicalToken)` (64-hex) và `caseCode` (`CASE-YYYY-XXXXXX`). **Tuyệt đối không lưu `tokenId` gốc trong DB** và không hiển thị `tokenId` trên giao diện/API Quản trị viên.
+- **Mã hóa đầu-cuối tại Database (Encryption at Rest):** Toàn bộ nội dung nhạy cảm (`textContent`, `ocrText`, `studentNote`, `evidenceImage`, `evidenceExcerpt`, `detectedSignals`, `legalPsychImpact`, `psychologicalFirstAid`, `actionableSteps`, `messages[].content`, `internalNotes[].content`) được mã hóa **AES-256-GCM** (`enc:v1:<iv>:<tag>:<ct>`) bằng `DATA_ENCRYPTION_KEY` kèm AAD `caseCode` trước khi ghi vào MongoDB/Memory DB; `contentTokens` chống trùng lặp dùng blind index HMAC.
+- **Mã PIN 4–6 số & Chống dò mã:** Học sinh có thể đặt PIN tùy chọn (`bcryptjs`); tra cứu qua `POST /api/student/lookup` và nhắn tin qua `POST /api/student/messages` (tránh lộ mã trên URL GET), sử dụng so sánh constant-time (`timingSafeEqualHex`), trễ giả lập ~120ms khi sai và khóa tạm `429` (`Retry-After`) sau 5 lần sai/15 phút.
+- **Zero-Log HTTP & Client Panic Button:** Toàn bộ route học sinh gắn `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `Permissions-Policy: geolocation=(), camera=(), microphone=()`, không `Set-Cookie`, không lưu `localStorage` lịch sử mã, và tích hợp nút **Thoát nhanh (Panic)** + phím tắt `Esc × 2` (trong 600ms) xóa sạch dữ liệu tạm trên trình duyệt và chuyển hướng ngay tới `https://www.google.com`.
 
-### 3. Phòng thủ Prompt Injection 3 Lớp (`src/services/promptDefense.js` + `src/services/aiAnalyzer.js`)
-- **Lớp 1 — Pre-LLM Firewall (`scanPromptInjection`):** Chuẩn hóa NFKC, loại ký tự zero-width, phát hiện kỹ thuật né bằng khoảng trắng/dấu chấm/leetspeak (`i g n o r e`, `1gn0r3`) và từ khóa jailbreak/lạc đề tiếng Việt + tiếng Anh trên cả nội dung nhập **lẫn `ocrText` trích xuất từ ảnh** (*Anti-Indirect Prompt Injection*). Trả về câu từ chối chuẩn (`STANDARD_REFUSAL_MESSAGE`) với **0 Cloud AI calls**.
-- **Lớp 2 — XML Sandboxing & Immutable Directive:** Đóng gói dữ liệu không tin cậy trong `<untrusted_student_input>` và `<untrusted_ocr_text>` (thoát thẻ đóng giả mạo), áp dụng `IMMUTABLE_CORE_DIRECTIVE`, nhiệt độ thấp (`temperature: 0.1` phân tích / `0.35` chat) và ép kiểu JSON Schema + Zod.
-- **Lớp 3 — Post-LLM Output Guard (`guardAiAnalysisOutput` & `guardAiChatOutput`):** Kiểm tra đầu ra từ Gemini; nếu phát hiện dấu hiệu tuân theo jailbreak, rò rỉ system prompt hoặc sinh code block lạc đề sẽ lập tức thay thế bằng `STANDARD_REFUSAL_MESSAGE` và gắn cờ `is_off_topic: true`.
+### 3. Multi-Layer Anti-Spam & Phòng thủ Prompt Injection 3 Lớp (`localGuard.js`, `lruCache.js`, `promptDefense.js`)
+- **Privacy-Preserving Rate Limiter & Honeypot:** Băm IP trên RAM bằng HMAC-SHA256 + CSPRNG salt xoay mỗi 60 phút (**0 IP lưu DB/log**), theo dõi thống kê chặn trực tiếp (`blockedSpam`, `blockedGibberish`, `blockedPromptInjection`, `blockedImageGate`, `blockedBruteForce`), bẫy `.hp-trap-field` (`hp_website`), lọc gibberish/link rác (giữ ngoại lệ cho cụm cầu cứu khẩn cấp).
+- **3-Layer Prompt Locking:** Layer 1 pre-LLM regex/deobfuscation firewall trên cả text và `ocrText` (`0` Cloud AI calls); Layer 2 `<untrusted_student_input>`/`<untrusted_ocr_text>` XML sandboxing + `IMMUTABLE_CORE_DIRECTIVE` + `temperature: 0.1`/`0.35`; Layer 3 `guardAiAnalysisOutput` & `guardAiChatOutput` chặn rò rỉ prompt và code block lạc đề.
 
-### 4. AppSec, MongoDB Zero-Identity & Phân quyền RBAC
-- **HTTP Security Headers (`helmet`):** Chính sách CSP chặt chẽ (`script-src 'self'` không `unsafe-inline` nhờ tách `public/theme-init.js`), `X-Frame-Options`, `X-Content-Type-Options`, HSTS ở môi trường `production`.
-- **Strict CORS:** Chỉ cho phép same-origin hoặc các domain khai báo trong `ALLOWED_ORIGINS`; mọi cross-origin trái phép bị chặn với `403 CORS_FORBIDDEN`.
-- **NoSQL Injection & XSS Defense:** Middleware `sanitizeNoSqlPayload` loại bỏ đệ quy các key bắt đầu bằng `$` hoặc chứa `.`; `sanitizeXssText` lọc thẻ nguy hiểm (`<script>`, `on*=`, `javascript:`, `<iframe>`) trước khi lưu DB; validate `:id` ObjectId và query params bằng `Zod`.
-- **Error Sanitization:** Tuyệt đối không rò rỉ `err.stack`, đường dẫn nội bộ hay lỗi DB ra HTTP response.
-- **MongoDB Zero-Identity & RBAC:** Lưu trữ 3 collection (`reports`, `messages`, `users`) với `strict: true`; tách biệt `/`, `/admin`, `/counselor`; hỗ trợ `SUPER_ADMIN` / `COUNSELOR`, Red Alert SSE (Mức 3) và xoay vòng `GEMINI_API_KEYS` phân cách bởi `;`.
+### 4. Quản trị Ca Tư vấn, Bảo mật Phiên & Kiểm toán Bất biến (`server.js`, `database.js`, `public/admin.js`)
+- **Bảo mật Tài khoản & Phiên RBAC:** Chính sách mật khẩu mạnh (`>= 8` ký tự gồm hoa, thường, số, ký tự đặc biệt); bắt buộc đổi mật khẩu lần đầu (`mustChangePassword` -> `403 MUST_CHANGE_PASSWORD`); tự khóa tạm tài khoản 15 phút sau 5 lần đăng nhập sai (`423 ACCOUNT_TEMP_LOCKED` + SSE `security_alert`); `tokenVersion` hỗ trợ **Force Logout mọi thiết bị** (`401 TOKEN_REVOKED`); tự động đăng xuất trên trình duyệt sau **30 phút không thao tác**.
+- **Điều phối & Xử lý Hồ sơ theo `caseCode`:** Nhận xử lý ca (`claim`), phân công tư vấn viên (`assign`, `SUPER_ADMIN`), ghi chú nội bộ mã hóa (`internalNotes`, ẩn hoàn toàn với học sinh), điều chỉnh mức rủi ro có lý do & lịch sử (`riskHistory`), gắn thẻ (`tags`), khóa/mở khóa chat chống quấy rối (`isChatLocked` -> `403 CASE_CHAT_LOCKED`), và mẫu phản hồi nhanh (`replyTemplates.js`).
+- **Nhật ký Kiểm toán Bất biến (`audit_logs`) & Giám sát Hệ thống:** Chặn sửa/xóa ở cấp Mongoose schema; chỉ `SUPER_ADMIN` được truy vấn `/api/admin/audit-logs`, xem `/api/admin/system-health` (hiển thị `GEMINI_API_KEYS` dạng ẩn `AIza...1234`, trạng thái MongoDB/Rust/LocalGuard), xem biểu đồ xu hướng & thời gian phản hồi trung bình, và xuất thống kê ẩn danh (`/api/admin/analytics/export`, **0% nội dung thô học sinh**).
+- **AppSec Headers & Sanitization:** Helmet strict CSP (`script-src 'self'`), strict CORS (`ALLOWED_ORIGINS`), chống NoSQL Injection (`sanitizeNoSqlPayload`), chống XSS (`sanitizeXssText`), validate ObjectId/Query bằng Zod và che giấu stack trace ở `production`.
 
 ---
 
@@ -39,12 +40,13 @@ Module N-API viết bằng Rust (`napi` v2, `image` v0.25, `sha2`, `hex`) biên 
 **Yêu cầu:**
 - Node.js `>= 22.0.0`
 - MongoDB URI (MongoDB Atlas hoặc Local MongoDB)
-- Rust toolchain (`rustc` & `cargo` stable) nếu muốn tự biên dịch lại `native_core/safeschool_native.node`
+- Rust toolchain (`rustc` & `cargo` stable) để biên dịch `native_core/safeschool_native.node`
 
 ```bash
 npm install
 cp .env.example .env
-# Cấu hình MONGODB_URI, JWT_SECRET, DEFAULT_ADMIN_USER, DEFAULT_ADMIN_PASS, GEMINI_API_KEYS vào .env
+# Cấu hình MONGODB_URI, JWT_SECRET, TOKEN_PEPPER, DATA_ENCRYPTION_KEY,
+# DEFAULT_ADMIN_USER, DEFAULT_ADMIN_PASS, GEMINI_API_KEYS vào .env
 
 # Biên dịch module Rust N-API và CSS production
 npm run build:native
@@ -59,7 +61,7 @@ npm start
 
 ### Kiểm thử tự động
 
-Chạy đầy đủ cả bộ kiểm thử hồi quy API/DB (`tests/api.test.js`) và bộ kiểm thử bảo mật, Rust core, Quality Gate, Forensics, Prompt Locking & AppSec (`tests/security_and_core.test.js`):
+Chạy đầy đủ cả 3 bộ kiểm thử (`tests/api.test.js`, `tests/security_and_core.test.js`, `tests/anonymity_and_admin.test.js`):
 
 ```bash
 npm test
@@ -88,8 +90,10 @@ docker run -p 3000:3000 --env-file .env safeschool-ai
 | `NODE_ENV` | Có | Đặt `production` |
 | `MONGODB_URI` | Có | Chuỗi kết nối MongoDB Atlas |
 | `JWT_SECRET` | Có | Chuỗi ngẫu nhiên >= 32 ký tự (`render.yaml` dùng `generateValue: true`) |
+| `TOKEN_PEPPER` | Có | Pepper 64-hex / >= 32 ký tự cho HMAC-SHA256 Token (`generateValue: true`) |
+| `DATA_ENCRYPTION_KEY` | Có | Khóa 64-hex / >= 32 ký tự cho AES-256-GCM mã hóa DB (`generateValue: true`) |
 | `DEFAULT_ADMIN_USER` | Có | Tên đăng nhập `SUPER_ADMIN` khởi tạo lần đầu (mặc định `admin`) |
-| `DEFAULT_ADMIN_PASS` | Có | Mật khẩu `SUPER_ADMIN` khởi tạo lần đầu (đặt trên Render Dashboard) |
+| `DEFAULT_ADMIN_PASS` | Có | Mật khẩu mạnh `SUPER_ADMIN` khởi tạo lần đầu (đặt trên Render Dashboard) |
 | `GEMINI_API_KEYS` | Khuyên dùng | Các Google AI Studio API Key cách nhau bằng `;` |
 | `GEMINI_MODEL` | Tùy chọn | Mặc định `gemini-3.5-flash-lite` |
 | `OCR_ENABLED` | Tùy chọn | `true` (bật Local OCR Tesseract.js `vie+eng`) |

@@ -5,8 +5,10 @@ const sharp = require('sharp');
 const nativeLoader = require('../../native_core');
 
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
+const MAX_STRIP_BYTES = 12 * 1024 * 1024;
 const MAX_IMAGE_DIM = 4096;
 const MAX_IMAGE_PIXELS = 16_777_216;
+const CROCKFORD_SAFE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 
 const MSG_INVALID_MAGIC =
   'File ảnh không hợp lệ hoặc bị đổi đuôi giả mạo. Chỉ chấp nhận ảnh chụp màn hình PNG, JPG hoặc WebP thật.';
@@ -922,6 +924,119 @@ function computeSimhash64(text) {
   return computeSimhash64Fallback(normalized);
 }
 
+function generateSecureTokenFallback(groups = 5, groupLen = 4) {
+  const safeGroups = Math.max(1, Math.min(16, Math.floor(Number(groups) || 5)));
+  const safeLen = Math.max(1, Math.min(16, Math.floor(Number(groupLen) || 4)));
+  const totalChars = safeGroups * safeLen;
+
+  let collected = '';
+  while (collected.length < totalChars) {
+    const chunk = crypto.randomBytes(64);
+    for (let i = 0; i < chunk.length; i += 1) {
+      const b = chunk[i];
+      if (b < 248) {
+        collected += CROCKFORD_SAFE_ALPHABET[b % 31];
+        if (collected.length === totalChars) break;
+      }
+    }
+  }
+
+  const parts = [];
+  for (let i = 0; i < totalChars; i += safeLen) {
+    parts.push(collected.slice(i, i + safeLen));
+  }
+  return `SS-${parts.join('-')}`;
+}
+
+function generateSecureTokenNative(groups = 5, groupLen = 4) {
+  const safeGroups = Math.max(1, Math.min(16, Math.floor(Number(groups) || 5)));
+  const safeLen = Math.max(1, Math.min(16, Math.floor(Number(groupLen) || 4)));
+  if (isNativeLoaded()) {
+    return nativeLoader.nativeBinding.generateSecureTokenNative(safeGroups, safeLen);
+  }
+  return generateSecureTokenFallback(safeGroups, safeLen);
+}
+
+function resolveStripTargetFormat(targetFormat, detectedFormat) {
+  const cleaned = targetFormat == null ? '' : String(targetFormat).trim().toLowerCase();
+  if (!cleaned) return detectedFormat;
+  if (cleaned === 'png' || cleaned === 'image/png') return 'png';
+  if (cleaned === 'jpeg' || cleaned === 'jpg' || cleaned === 'image/jpeg' || cleaned === 'image/jpg') {
+    return 'jpeg';
+  }
+  if (cleaned === 'webp' || cleaned === 'image/webp') return 'webp';
+  throw new Error('Định dạng đích không hợp lệ. Chỉ hỗ trợ png, jpeg hoặc webp.');
+}
+
+async function stripImageMetadataFallback(buf, targetFormat) {
+  if (!buf || buf.length === 0) {
+    throw new Error(MSG_INVALID_MAGIC);
+  }
+  if (buf.length > MAX_STRIP_BYTES) {
+    throw new Error('Kích thước ảnh vượt quá giới hạn cho phép.');
+  }
+  const detectedFmt = detectMagicFormat(buf);
+  if (!detectedFmt) {
+    throw new Error(MSG_INVALID_MAGIC);
+  }
+  if (
+    detectedFmt === 'png' &&
+    buf.length >= 24 &&
+    buf.subarray(12, 16).toString('ascii') === 'IHDR'
+  ) {
+    const ihdrW = buf.readUInt32BE(16);
+    const ihdrH = buf.readUInt32BE(20);
+    if (ihdrW > MAX_IMAGE_DIM || ihdrH > MAX_IMAGE_DIM || ihdrW * ihdrH > MAX_IMAGE_PIXELS) {
+      throw new Error(MSG_BOMB_REJECTED);
+    }
+  }
+
+  let meta;
+  try {
+    meta = await sharp(buf, { failOn: 'error', limitInputPixels: MAX_IMAGE_PIXELS }).metadata();
+  } catch (err) {
+    if (String(err?.message || '').toLowerCase().includes('pixel limit')) {
+      throw new Error(MSG_BOMB_REJECTED);
+    }
+    throw new Error(MSG_CORRUPTED);
+  }
+
+  const rawW = Number(meta.width || 0);
+  const rawH = Number(meta.height || 0);
+  if (rawW === 0 || rawH === 0) {
+    throw new Error(MSG_CORRUPTED);
+  }
+  if (rawW > MAX_IMAGE_DIM || rawH > MAX_IMAGE_DIM || rawW * rawH > MAX_IMAGE_PIXELS) {
+    throw new Error(MSG_BOMB_REJECTED);
+  }
+
+  const outFmt = resolveStripTargetFormat(targetFormat, detectedFmt);
+  let pipeline = sharp(buf, { failOn: 'error', limitInputPixels: MAX_IMAGE_PIXELS }).rotate();
+  if (outFmt === 'png') {
+    return pipeline.png({ compressionLevel: 6 }).toBuffer();
+  }
+  if (outFmt === 'jpeg') {
+    return pipeline.flatten({ background: '#ffffff' }).jpeg({ quality: 88 }).toBuffer();
+  }
+  return pipeline.webp({ quality: 88, lossless: true }).toBuffer();
+}
+
+async function stripImageMetadata(buffer, targetFormat) {
+  const buf = toBuffer(buffer);
+  if (!buf || buf.length === 0) {
+    throw new Error(MSG_INVALID_MAGIC);
+  }
+  const normalizedTarget =
+    targetFormat === undefined || targetFormat === null ? undefined : String(targetFormat);
+
+  return runWithNativeConcurrency(async () => {
+    if (isNativeLoaded()) {
+      return nativeLoader.nativeBinding.stripImageMetadataNative(buf, normalizedTarget);
+    }
+    return stripImageMetadataFallback(buf, normalizedTarget);
+  });
+}
+
 module.exports = {
   isNativeLoaded,
   runWithNativeConcurrency,
@@ -929,4 +1044,6 @@ module.exports = {
   preprocessImageForOcrNative,
   hammingDistanceHex,
   computeSimhash64,
+  generateSecureTokenNative,
+  stripImageMetadata,
 };

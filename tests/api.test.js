@@ -169,35 +169,41 @@ async function startTestServer(options = {}) {
 }
 
 test('Mongoose schemas enforce 3-level risk, valid status/roles, and strict Zero-Identity', async () => {
+  const validTokenHash = 'a'.repeat(64);
   const validReport = new ReportModel({
-    tokenId: 'SH-AB12CD34',
+    caseCode: 'CASE-2026-AB23CD',
+    tokenHash: validTokenHash,
     riskLevel: 3,
     urgentAlert: true,
     category: 'Đe dọa bạo lực / Tống tiền',
     status: 'pending',
     ip: '192.168.1.1', // strict: true phải loại bỏ hoàn toàn trường PII
     realName: 'Nguyễn Văn A',
+    tokenId: 'SS-PLAIN-TEXT-SHOULD-BE-STRIPPED',
   });
   await validReport.validate();
   assert.equal(validReport.get('ip'), undefined);
   assert.equal(validReport.get('realName'), undefined);
+  assert.equal(validReport.get('tokenId'), undefined);
 
   const invalidRisk4 = new ReportModel({
-    tokenId: 'SH-AB12CD34',
+    caseCode: 'CASE-2026-AB23CD',
+    tokenHash: validTokenHash,
     riskLevel: 4,
     category: 'Test',
   });
   await assert.rejects(() => invalidRisk4.validate(), /riskLevel/);
 
   const invalidOldEnum = new ReportModel({
-    tokenId: 'SH-AB12CD34',
+    caseCode: 'CASE-2026-AB23CD',
+    tokenHash: validTokenHash,
     riskLevel: 'CRITICAL',
     category: 'Test',
   });
   await assert.rejects(() => invalidOldEnum.validate());
 
   const validMsg = new MessageModel({
-    tokenId: 'SH-AB12CD34',
+    caseCode: 'CASE-2026-AB23CD',
     senderRole: 'AI',
     content: 'Phản hồi sơ cứu tâm lý.',
   });
@@ -269,7 +275,7 @@ test('Deduplication detects exact/perceptual images (dHash) and normalized/simil
 
   const recent = [
     {
-      tokenId: 'SH-ORIG0001',
+      caseCode: 'CASE-2026-ORIG23',
       imageHash: computeSha256(png1),
       imagePerceptualHash: dHash1,
       contentHash: computeSha256(normalizeText('Cả nhóm chat đang tẩy chay và nói xấu bạn An liên tục!')),
@@ -377,10 +383,18 @@ test('Student Portal: separated HTML portals, 3-level risk, deduplication cache 
   assert.ok(doneEv);
   assert.equal(doneEv.data.ok, true);
   assert.equal(doneEv.data.report.riskLevel, 2);
-  assert.match(doneEv.data.report.tokenId, /^SH-[A-Z0-9]{8}$/);
+  assert.match(
+    doneEv.data.report.tokenId,
+    /^SS-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}(-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}){4}$/
+  );
+  assert.match(
+    doneEv.data.report.caseCode,
+    /^CASE-\d{4}-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4,8}$/
+  );
   assert.equal(ctx.capturedCalls.analyze.length, 1);
 
   const tokenId = doneEv.data.report.tokenId;
+  const caseCode = doneEv.data.report.caseCode;
 
   // Gửi lại nội dung trùng lặp (cả text lẫn student_note sau chuẩn hóa) -> chống trùng lặp tái sử dụng kết quả, KHÔNG gọi AI lần 2!
   const dupRes = await ctx.request('/api/reports', {
@@ -392,19 +406,28 @@ test('Student Portal: separated HTML portals, 3-level risk, deduplication cache 
   });
   assert.equal(dupRes.status, 201);
   assert.equal(dupRes.data.deduplication.isDuplicate, true);
-  assert.equal(dupRes.data.deduplication.duplicateOfTokenId, tokenId);
+  assert.equal(dupRes.data.deduplication.duplicateOfCaseCode, caseCode);
+  assert.equal(dupRes.data.deduplication.duplicateOfTokenId, undefined);
   assert.equal(ctx.capturedCalls.analyze.length, 1);
 
-  // Tra cứu Token ID (không phân biệt chữ hoa/thường) & nhắn tin kèm trợ lý AI
+  // Tra cứu Token ID (Zero-Trace POST + GET compat, không phân biệt hoa/thường) & nhắn tin kèm trợ lý AI
+  const postLookup = await ctx.request('/api/student/lookup', {
+    method: 'POST',
+    body: { tokenId: tokenId.toLowerCase() },
+  });
+  assert.equal(postLookup.status, 200);
+  assert.equal(postLookup.data.report.caseCode, caseCode);
+
   const lookup = await ctx.request(`/api/reports/${tokenId.toLowerCase()}`);
   assert.equal(lookup.status, 200);
   assert.equal(lookup.data.messages.length, 2); // STUDENT note + AI first-aid
   assert.equal(lookup.data.messages[0].senderRole, 'STUDENT');
   assert.equal(lookup.data.messages[1].senderRole, 'AI');
 
-  const followUp = await ctx.request(`/api/reports/${tokenId}/messages`, {
+  const followUp = await ctx.request('/api/student/messages', {
     method: 'POST',
     body: {
+      tokenId,
       content: 'Em cần làm gì nếu các bạn tiếp tục nhắn tin xúc phạm?',
       askAi: true,
     },
@@ -488,7 +511,15 @@ test('Admin/Counselor Portal: JWT Auth, Brute-Force Lockout, Strict RBAC, Level 
     body: { username: 'co_lan', password: 'Counselor@123' },
   });
   assert.equal(counselorLogin.status, 200);
-  const counselorHeaders = { authorization: `Bearer ${counselorLogin.data.token}` };
+  assert.equal(counselorLogin.data.mustChangePassword, true);
+  const changePwRes = await ctx.request('/api/auth/change-password', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${counselorLogin.data.token}` },
+    body: { newPassword: 'CounselorNew@2026!' },
+  });
+  assert.equal(changePwRes.status, 200);
+  assert.equal(changePwRes.data.mustChangePassword, false);
+  const counselorHeaders = { authorization: `Bearer ${changePwRes.data.token}` };
 
   // 3. RBAC: COUNSELOR KHÔNG được truy cập API quản lý tài khoản!
   const forbiddenUsersList = await ctx.request('/api/admin/users', { headers: counselorHeaders });
@@ -540,9 +571,10 @@ test('Admin/Counselor Portal: JWT Auth, Brute-Force Lockout, Strict RBAC, Level 
   });
   assert.equal(urgentCreate.status, 201);
   assert.equal(urgentCreate.data.report.urgentAlert, true);
-  const urgentTokenId = urgentCreate.data.report.tokenId;
+  const urgentCaseCode = urgentCreate.data.report.caseCode;
+  assert.match(urgentCaseCode, /^CASE-\d{4}-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4,8}$/);
 
-  // Đọc chunk từ SSE stream để xác nhận event urgent_report được phát tức thì!
+  // Đọc chunk từ SSE stream để xác nhận event urgent_report được phát tức thì với caseCode!
   let collectedAlertText = '';
   for (let i = 0; i < 4; i += 1) {
     const chunk = await reader.read();
@@ -550,7 +582,8 @@ test('Admin/Counselor Portal: JWT Auth, Brute-Force Lockout, Strict RBAC, Level 
     if (collectedAlertText.includes('urgent_report')) break;
   }
   assert.match(collectedAlertText, /event: urgent_report/);
-  assert.match(collectedAlertText, new RegExp(urgentTokenId));
+  assert.match(collectedAlertText, new RegExp(urgentCaseCode));
+  assert.doesNotMatch(collectedAlertText, new RegExp(urgentCreate.data.report.tokenId));
   await reader.cancel().catch(() => {});
   sseAbort.abort();
 
@@ -563,14 +596,23 @@ test('Admin/Counselor Portal: JWT Auth, Brute-Force Lockout, Strict RBAC, Level 
   );
   assert.equal(dash.data.analytics.urgentActiveCount, 1);
   assert.deepEqual(dash.data.analytics.byRisk, { 1: 1, 2: 0, 3: 1 });
+  assert.equal(dash.data.reports[0].tokenId, undefined);
 
   const filterLevel3 = await ctx.request('/api/counselor/dashboard?riskLevel=3', {
     headers: counselorHeaders,
   });
   assert.equal(filterLevel3.data.reports.length, 1);
-  assert.equal(filterLevel3.data.reports[0].tokenId, urgentTokenId);
+  assert.equal(filterLevel3.data.reports[0].caseCode, urgentCaseCode);
+  assert.equal(filterLevel3.data.reports[0].tokenId, undefined);
 
-  const counselorReply = await ctx.request(`/api/counselor/reports/${urgentTokenId}/messages`, {
+  const detailCheck = await ctx.request(`/api/counselor/reports/${urgentCaseCode}`, {
+    headers: counselorHeaders,
+  });
+  assert.equal(detailCheck.status, 200);
+  assert.equal(detailCheck.data.report.caseCode, urgentCaseCode);
+  assert.equal(detailCheck.data.report.tokenId, undefined);
+
+  const counselorReply = await ctx.request(`/api/counselor/reports/${urgentCaseCode}/messages`, {
     method: 'POST',
     headers: counselorHeaders,
     body: { content: 'Cô Lan đã tiếp nhận ca khẩn cấp, em giữ nguyên bằng chứng và gọi cho cô ngay nhé.' },
@@ -845,7 +887,7 @@ test('Regression: visually similar chat screenshots with different OCR text & st
   assert.ok(ctx.capturedCalls.chat.length >= 1);
   const lastChatCall = ctx.capturedCalls.chat[ctx.capturedCalls.chat.length - 1];
   assert.ok(Array.isArray(lastChatCall.history) && lastChatCall.history.length >= 1);
-  assert.match(lastChatCall.history[0].text, new RegExp(r2.data.report.tokenId));
+  assert.match(lastChatCall.history[0].text, new RegExp(r2.data.report.caseCode));
 });
 
 test('Regression: transparent PNG OCR does not invert to dark mode, cross-key chat 403 falls back cleanly, and cookie Secure matches HTTPS', async (t) => {
@@ -951,7 +993,7 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   // 1. Unit check: findDuplicateContent fallback (no stored contentTokens) includes studentNote alongside textContent & ocrText
   const fallbackRecent = [
     {
-      tokenId: 'SH-FB000001',
+      caseCode: 'CASE-2026-FB2345',
       textContent: 'Nhóm chat lớp bình luận trêu chọc mình hơi quá trớn hôm qua',
       studentNote: 'Nhưng hôm nay bạn đó dọa đánh hội đồng và em muốn tự tử',
       ocrText: 'Mày coi chừng đó',
@@ -1029,7 +1071,7 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   });
   assert.equal(r3.status, 201);
   assert.equal(r3.data.deduplication.isDuplicate, true);
-  assert.equal(r3.data.deduplication.duplicateOfTokenId, r1.data.report.tokenId);
+  assert.equal(r3.data.deduplication.duplicateOfCaseCode, r1.data.report.caseCode);
   assert.equal(r3.data.report.riskLevel, 3);
   assert.equal(ctx.capturedCalls.analyze.length, 2);
 
@@ -1044,7 +1086,7 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   assert.equal(r4.status, 201);
   assert.equal(r4.data.deduplication.isDuplicate, true);
   assert.equal(r4.data.deduplication.reason, 'TEXT_SIMILAR');
-  assert.equal(r4.data.deduplication.duplicateOfTokenId, r2.data.report.tokenId);
+  assert.equal(r4.data.deduplication.duplicateOfCaseCode, r2.data.report.caseCode);
   assert.equal(r4.data.report.riskLevel, 1);
   assert.equal(ctx.capturedCalls.analyze.length, 2);
 
@@ -1059,7 +1101,7 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   assert.equal(r5.status, 201);
   assert.equal(r5.data.deduplication.isDuplicate, true);
   assert.equal(r5.data.deduplication.reason, 'TEXT_EXACT');
-  assert.equal(r5.data.deduplication.duplicateOfTokenId, r2.data.report.tokenId);
+  assert.equal(r5.data.deduplication.duplicateOfCaseCode, r2.data.report.caseCode);
   assert.equal(r5.data.report.riskLevel, 1);
   assert.equal(ctx.capturedCalls.analyze.length, 2);
 
@@ -1097,7 +1139,7 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   });
   assert.equal(afterTicketSameNote.status, 201);
   assert.equal(afterTicketSameNote.data.deduplication.isDuplicate, true);
-  assert.equal(afterTicketSameNote.data.deduplication.duplicateOfTokenId, ticketA.data.report.tokenId);
+  assert.equal(afterTicketSameNote.data.deduplication.duplicateOfCaseCode, ticketA.data.report.caseCode);
   assert.equal(ctx.capturedCalls.analyze.length, 3);
 
   // 4. IMAGE_EXACT với student_note Mức 3 theo sau bởi cùng ảnh + student_note rỗng KHÔNG thừa hưởng Mức 3
@@ -1140,7 +1182,7 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   assert.equal(imgR3.status, 201);
   assert.equal(imgR3.data.deduplication.isDuplicate, true);
   assert.equal(imgR3.data.deduplication.reason, 'IMAGE_EXACT');
-  assert.equal(imgR3.data.deduplication.duplicateOfTokenId, imgR1.data.report.tokenId);
+  assert.equal(imgR3.data.deduplication.duplicateOfCaseCode, imgR1.data.report.caseCode);
   assert.equal(ctx.capturedCalls.analyze.length, 5);
 
   // 5. IMAGE_SIMILAR (ocrText rỗng) với báo cáo khác student_note chen giữa vẫn tìm đúng báo cáo gốc khớp student_note
@@ -1186,7 +1228,7 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   assert.equal(simR3.status, 201);
   assert.equal(simR3.data.deduplication.isDuplicate, true);
   assert.equal(simR3.data.deduplication.reason, 'IMAGE_SIMILAR');
-  assert.equal(simR3.data.deduplication.duplicateOfTokenId, simR1.data.report.tokenId);
+  assert.equal(simR3.data.deduplication.duplicateOfCaseCode, simR1.data.report.caseCode);
   assert.equal(simR3.data.report.riskLevel, 3);
   assert.equal(ctx.capturedCalls.analyze.length, 7);
 });
