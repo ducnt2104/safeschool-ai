@@ -3780,3 +3780,198 @@ html.dark .role-badge.is-counselor {
   color: #7dd3fc;
   border-color: rgba(56, 189, 248, 0.45);
 }
+
+/* ==================== ANTI-BOT HONEYPOT, GUARDRAIL REFUSAL & IMAGE FORENSICS UI ==================== */
+.hp-trap-field,
+input[type="text"].hp-trap-field {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.chat-bubble.is-assistant.is-guard-refusal {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
+html.dark .chat-bubble.is-assistant.is-guard-refusal {
+  background: rgba(15, 23, 42, 0.85);
+  border-color: #475569;
+  color: #cbd5e1;
+}
+
+.triage-item-forensics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.forensics-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 0.76rem;
+  font-weight: 700;
+  border: 1px solid transparent;
+}
+
+.forensics-pill.is-warning,
+.forensics-score-pill.is-warning {
+  background: #fff7ed;
+  border-color: #fdba74;
+  color: #9a3412;
+}
+
+html.dark .forensics-pill.is-warning,
+html.dark .forensics-score-pill.is-warning {
+  background: rgba(249, 115, 22, 0.18);
+  border-color: rgba(251, 146, 60, 0.5);
+  color: #fdba74;
+}
+
+.forensics-card {
+  margin-top: 10px;
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.forensics-card.is-suspected {
+  background: #fffbeb;
+  border-color: #fcd34d;
+}
+
+html.dark .forensics-card {
+  background: #0f172a;
+  border-color: #334155;
+}
+
+html.dark .forensics-card.is-suspected {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+.forensics-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.forensics-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.forensics-title-wrap svg {
+  width: 17px;
+  height: 17px;
+  color: var(--teal-700);
+  flex-shrink: 0;
+}
+
+.forensics-card.is-suspected .forensics-title-wrap svg {
+  color: #b45309;
+}
+
+html.dark .forensics-title-wrap svg {
+  color: #2dd4bf;
+}
+
+html.dark .forensics-card.is-suspected .forensics-title-wrap svg {
+  color: #fbbf24;
+}
+
+.forensics-card-head h4 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.forensics-score-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+  border: 1px solid transparent;
+}
+
+.forensics-score-pill.is-verified {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+  color: #047857;
+}
+
+.forensics-score-pill.is-caution {
+  background: #fefce8;
+  border-color: #fde047;
+  color: #854d0e;
+}
+
+html.dark .forensics-score-pill.is-verified {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: #6ee7b7;
+}
+
+html.dark .forensics-score-pill.is-caution {
+  background: rgba(234, 179, 8, 0.16);
+  border-color: rgba(250, 204, 21, 0.45);
+  color: #fde047;
+}
+
+.forensics-warning-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: #ffedd5;
+  border: 1px solid #fb923c;
+  color: #9a3412;
+  font-size: 0.85rem;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.forensics-warning-banner svg {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+html.dark .forensics-warning-banner {
+  background: rgba(249, 115, 22, 0.16);
+  border-color: rgba(251, 146, 60, 0.5);
+  color: #fed7aa;
+}
+
+.forensics-reasons-list {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}

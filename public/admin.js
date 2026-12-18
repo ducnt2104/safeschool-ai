@@ -253,6 +253,19 @@
 
       top.append(codeSpan, riskSpan, statusSpan);
 
+      const authScore = Number.isFinite(Number(item.authenticityScore))
+        ? Math.max(0, Math.min(100, Math.round(Number(item.authenticityScore))))
+        : 100;
+      let forensicsRow = null;
+      if (item.suspectedAiOrEdited) {
+        forensicsRow = document.createElement('div');
+        forensicsRow.className = 'triage-item-forensics';
+        const warnPill = document.createElement('span');
+        warnPill.className = 'forensics-pill is-warning';
+        warnPill.textContent = `Nghi ngờ AI/Chỉnh sửa · ${authScore}/100`;
+        forensicsRow.appendChild(warnPill);
+      }
+
       const cat = document.createElement('div');
       cat.className = 'triage-item-cat';
       cat.textContent = item.isDuplicate ? `[Trùng lặp] ${item.category}` : item.category;
@@ -275,7 +288,11 @@
       rightFoot.textContent = C.formatDateTime(item.createdAt);
 
       foot.append(leftFoot, rightFoot);
-      btn.append(top, cat, preview, foot);
+      if (forensicsRow) {
+        btn.append(top, forensicsRow, cat, preview, foot);
+      } else {
+        btn.append(top, cat, preview, foot);
+      }
 
       btn.addEventListener('click', () => {
         loadReportDetail(item.tokenId, true, { explicit: true });
@@ -359,6 +376,58 @@
       } else {
         if (evImg.getAttribute('src')) evImg.removeAttribute('src');
         evWrap.hidden = true;
+      }
+
+      const forensicsWrap = document.getElementById('cd-forensics-wrap');
+      const forensicsScorePill = document.getElementById('cd-forensics-score-pill');
+      const forensicsWarning = document.getElementById('cd-forensics-warning');
+      const forensicsReasonsEl = document.getElementById('cd-forensics-reasons');
+      if (forensicsWrap) {
+        const reasons = Array.isArray(report.forensicsReasons)
+          ? report.forensicsReasons.filter((r) => typeof r === 'string' && r.trim())
+          : [];
+        const hasForensics = Boolean(
+          report.evidenceImage || report.hasImage || report.suspectedAiOrEdited || reasons.length > 0
+        );
+        if (hasForensics) {
+          const authScore = Number.isFinite(Number(report.authenticityScore))
+            ? Math.max(0, Math.min(100, Math.round(Number(report.authenticityScore))))
+            : 100;
+          const isSuspected = Boolean(report.suspectedAiOrEdited);
+          forensicsWrap.classList.toggle('is-suspected', isSuspected);
+
+          if (forensicsScorePill) {
+            const pillClass = isSuspected ? 'is-warning' : authScore >= 80 ? 'is-verified' : 'is-caution';
+            forensicsScorePill.className = `forensics-score-pill ${pillClass}`;
+            forensicsScorePill.textContent = isSuspected
+              ? `Nghi ngờ AI/Chỉnh sửa · ${authScore}/100`
+              : `Độ xác thực: ${authScore}/100`;
+          }
+          if (forensicsWarning) {
+            forensicsWarning.hidden = !isSuspected;
+          }
+          if (forensicsReasonsEl) {
+            forensicsReasonsEl.textContent = '';
+            if (reasons.length > 0) {
+              for (const reason of reasons) {
+                const li = document.createElement('li');
+                li.textContent = reason;
+                forensicsReasonsEl.appendChild(li);
+              }
+            } else {
+              const li = document.createElement('li');
+              li.textContent = isSuspected
+                ? 'Phát hiện bất thường trong siêu dữ liệu hoặc cấu trúc điểm ảnh.'
+                : 'Không phát hiện dấu hiệu tạo bởi AI hoặc chỉnh sửa cục bộ bất thường.';
+              forensicsReasonsEl.appendChild(li);
+            }
+            forensicsReasonsEl.hidden = false;
+          }
+          forensicsWrap.hidden = false;
+        } else {
+          forensicsWrap.hidden = true;
+          forensicsWrap.classList.remove('is-suspected');
+        }
       }
 
       document.getElementById('cd-excerpt').textContent =
@@ -532,13 +601,26 @@
       'Khoi_Lop',
       'Trang_Thai',
       'Trung_Lap',
+      'Diem_Xac_Thuc_Anh',
+      'Nghi_Ngo_AI_Chinh_Sua',
       'Van_Ban_OCR',
       'Dau_Hieu_AI',
       'Thoi_Gian_Tao',
     ];
 
-    const rows = reports.map((r) =>
-      [
+    const rows = reports.map((r) => {
+      const hasForensics = Boolean(
+        r.hasImage ||
+          r.suspectedAiOrEdited ||
+          (Number.isFinite(Number(r.authenticityScore)) && Number(r.authenticityScore) < 100)
+      );
+      const authScoreCell = hasForensics
+        ? Number.isFinite(Number(r.authenticityScore))
+          ? Math.round(Number(r.authenticityScore))
+          : 100
+        : 'Khong_co_anh';
+      const suspectedCell = r.suspectedAiOrEdited ? 'CO' : 'KHONG';
+      return [
         r.tokenId,
         C.RISK_META[r.riskLevel]?.shortLabel || r.riskLevel,
         r.riskLevel === 3 ? 'CO' : 'KHONG',
@@ -546,13 +628,15 @@
         C.GRADE_META[r.gradeLevel] || 'Ẩn danh',
         C.STATUS_META[r.status]?.label || r.status,
         r.isDuplicate ? `Trung ${r.duplicateOfTokenId || ''}` : 'Khong',
+        authScoreCell,
+        suspectedCell,
         r.ocrText || '',
         r.detectedSignals || '',
         C.formatDateTime(r.createdAt),
       ]
         .map(csvEscapeCell)
-        .join(',')
-    );
+        .join(',');
+    });
 
     const csvContent = `\uFEFF${headers.join(',')}\r\n${rows.join('\r\n')}`;
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -592,7 +676,17 @@
         table.className = 'print-report-table';
         const thead = document.createElement('thead');
         const headRow = document.createElement('tr');
-        for (const col of ['Token ID', 'Mức độ', 'Phân loại', 'Khối', 'Trạng thái', 'Dấu hiệu & Trích đoạn', 'Thời gian']) {
+        for (const col of [
+          'Token ID',
+          'Mức độ',
+          'Phân loại',
+          'Khối',
+          'Trạng thái',
+          'Điểm xác thực ảnh',
+          'Nghi ngờ AI/Chỉnh sửa',
+          'Dấu hiệu & Trích đoạn',
+          'Thời gian',
+        ]) {
           const th = document.createElement('th');
           th.textContent = col;
           headRow.appendChild(th);
@@ -603,12 +697,27 @@
         const tbody = document.createElement('tbody');
         for (const r of reports) {
           const tr = document.createElement('tr');
+          const hasForensics = Boolean(
+            r.hasImage ||
+              r.suspectedAiOrEdited ||
+              (Number.isFinite(Number(r.authenticityScore)) && Number(r.authenticityScore) < 100)
+          );
+          const authScoreText = hasForensics
+            ? `${
+                Number.isFinite(Number(r.authenticityScore))
+                  ? Math.round(Number(r.authenticityScore))
+                  : 100
+              }/100`
+            : 'Không có ảnh';
+          const suspectedText = r.suspectedAiOrEdited ? 'Có' : 'Không';
           const cells = [
             r.tokenId,
             C.RISK_META[r.riskLevel]?.shortLabel || r.riskLevel,
             r.category,
             C.GRADE_META[r.gradeLevel] || 'Ẩn danh',
             C.STATUS_META[r.status]?.label || r.status,
+            authScoreText,
+            suspectedText,
             r.evidenceExcerpt ? `"${r.evidenceExcerpt}" — ${r.detectedSignals}` : r.detectedSignals,
             C.formatDateTime(r.createdAt),
           ];

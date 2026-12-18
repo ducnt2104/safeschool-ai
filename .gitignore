@@ -5,4 +5,14 @@ data/
 *.db-wal
 *.db-shm
 .DS_Store
+Thumbs.db
 npm-debug.log*
+native_core/target/
+native_core/*.node
+native_core/*.dll
+native_core/*.so
+native_core/*.dylib
+native_core/*.lib
+native_core/*.exp
+native_core/*.pdb
+native_core/*.tmp-*

@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: safeschool-ai
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # MongoDB Atlas connection string (set securely in Render Dashboard)
+      - key: MONGODB_URI
+        sync: false
+      # Auto-generated 256-bit secret for signing JWT HttpOnly cookies
+      - key: JWT_SECRET
+        generateValue: true
+      # Default SUPER_ADMIN bootstrap account (only used when DB has 0 SUPER_ADMIN users)
+      - key: DEFAULT_ADMIN_USER
+        value: admin
+      - key: DEFAULT_ADMIN_PASS
+        sync: false
+      # Semicolon-separated Google AI Studio API keys (set securely in Render Dashboard)
+      - key: GEMINI_API_KEYS
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: OCR_ENABLED
+        value: "true"
+      # Comma-separated allowed CORS origins (e.g., https://safeschool-ai.onrender.com)
+      - key: ALLOWED_ORIGINS
+        sync: false
+      # Bounded native Rust thread concurrency semaphore (keep <= 2 on 512MB Render plans)
+      - key: NATIVE_CONCURRENCY_LIMIT
+        value: "2"

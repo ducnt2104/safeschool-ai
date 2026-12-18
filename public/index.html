@@ -4,21 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <script>
-    (function () {
-      var meta = document.querySelector('meta[name="color-scheme"]');
-      var stored = null;
-      try {
-        stored = localStorage.getItem('safeschool_theme');
-      } catch (e) {}
-      var isDark = stored === 'dark' || (stored !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-      document.documentElement.classList.toggle('dark', isDark);
-      document.documentElement.classList.toggle('light', !isDark);
-      if (meta) {
-        meta.content = (stored === 'dark' || stored === 'light') ? stored : 'light dark';
-      }
-    })();
-  </script>
+  <script src="/theme-init.js"></script>
   <meta name="description" content="SafeSchool AI (Lá chắn Số Học đường) — Cổng Học sinh 100% Ẩn danh: Phân tích bắt nạt mạng, Local OCR, Sơ cứu tâm lý 24/7 và Tư vấn học đường.">
   <title>SafeSchool AI — Cổng Học sinh Ẩn danh | Lá chắn Số Học đường</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
@@ -132,6 +118,7 @@
             </div>
 
             <form id="report-submit-form" novalidate>
+              <input type="text" name="hp_website" class="hp-trap-field" tabindex="-1" autocomplete="off" aria-hidden="true">
               <div id="tour-target-input-area" class="tour-input-cluster">
                 <div class="form-group">
                   <label for="report-text">Nội dung tin nhắn / bình luận / sự việc</label>
@@ -155,13 +142,13 @@
                       type="file"
                       id="image-input"
                       name="image"
-                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      accept="image/png,image/jpeg,image/webp"
                       class="visually-hidden"
                     >
                     <div id="dropzone-empty" class="dropzone-empty">
                       <i data-lucide="image-plus" aria-hidden="true"></i>
                       <p class="dropzone-title">Chạm để chọn ảnh, kéo thả hoặc nhấn <kbd>Ctrl+V</kbd></p>
-                      <span id="dropzone-hint" class="field-hint">Local OCR đọc chữ Messenger/Zalo/FB/TikTok · Tối đa 8MB</span>
+                      <span id="dropzone-hint" class="field-hint">Hỗ trợ PNG, JPG, WebP rõ nét (tự động kiểm tra chống mờ/giả mạo) · Local OCR · Tối đa 8MB</span>
                     </div>
                     <div id="dropzone-preview" class="dropzone-preview" hidden>
                       <img id="preview-img" src="" alt="Xem trước ảnh chụp màn hình đính kèm">
@@ -235,7 +222,7 @@
                   <div id="analyze-progress-fill" class="stage-progress-fill"></div>
                 </div>
                 <div class="stage-pills" aria-hidden="true">
-                  <span class="stage-pill" data-stage="optimize">1. Hash &amp; Lọc trùng</span>
+                  <span class="stage-pill" data-stage="optimize">1. Kiểm tra ảnh &amp; Lọc trùng</span>
                   <span class="stage-pill" data-stage="ocr">2. Local OCR</span>
                   <span class="stage-pill" data-stage="scanning">3. AI 3 Mức</span>
                   <span class="stage-pill" data-stage="first_aid">4. Cấp Token ID</span>
@@ -554,6 +541,7 @@
             <div id="chat-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
 
             <form id="chat-form" class="reply-form" novalidate>
+              <input type="text" name="hp_website" class="hp-trap-field" tabindex="-1" autocomplete="off" aria-hidden="true">
               <label for="chat-input" class="visually-hidden">Tin nhắn gửi Trợ lý AI Sơ cứu 24/7</label>
               <textarea
                 id="chat-input"

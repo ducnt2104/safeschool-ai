@@ -5,6 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const sharp = require('sharp');
 const { createWorker } = require('tesseract.js');
+const nativeCore = require('./nativeCore');
 
 const DEFAULT_TESSDATA_DIR = path.join(os.tmpdir(), 'safeschool-tessdata-v1');
 
@@ -56,11 +57,7 @@ function ensureLocalTrainedData(targetDir = DEFAULT_TESSDATA_DIR) {
  * - Co giãn kích thước tối ưu cho dấu tiếng Việt (upscale ảnh nhỏ, giới hạn ảnh quá lớn)
  * - Chuyển ảnh xám, tăng tương phản và làm nét nhẹ
  */
-async function preprocessImageForOcr(imageBuffer) {
-  if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
-    throw new Error('Buffer ảnh đầu vào cho OCR không hợp lệ.');
-  }
-
+async function preprocessImageForOcrSharpFallback(imageBuffer) {
   const base = sharp(imageBuffer, { failOn: 'none' }).rotate();
   const [meta, rawStats] = await Promise.all([base.metadata(), base.stats()]);
   let avgLuminance = 255;
@@ -124,7 +121,36 @@ async function preprocessImageForOcr(imageBuffer) {
     darkModeInverted,
     originalWidth: origWidth,
     processedWidth: targetWidth || origWidth,
+    engine: 'sharp-fallback',
   };
+}
+
+/**
+ * Tiền xử lý ảnh chụp màn hình Messenger / Zalo / Facebook / TikTok hoàn toàn trên RAM (zero disk leak cho ảnh tải lên):
+ * - Ưu tiên Rust nativeCore.preprocessImageForOcrNative (giới hạn đồng thời qua runWithNativeConcurrency)
+ * - Tự động nhận diện nền tối (Dark Mode) để đảo màu thành chữ đen nền trắng
+ */
+async function preprocessImageForOcr(imageBuffer) {
+  if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
+    throw new Error('Buffer ảnh đầu vào cho OCR không hợp lệ.');
+  }
+
+  if (typeof nativeCore.preprocessImageForOcrNative === 'function') {
+    try {
+      const nativeResult = await nativeCore.preprocessImageForOcrNative(imageBuffer);
+      if (nativeResult && Buffer.isBuffer(nativeResult.buffer) && nativeResult.buffer.length > 0) {
+        return nativeResult;
+      }
+    } catch {
+      // Fallback sang Sharp trên RAM nếu native không khả dụng
+    }
+  }
+
+  const runBounded =
+    typeof nativeCore.runWithNativeConcurrency === 'function'
+      ? nativeCore.runWithNativeConcurrency
+      : (fn) => fn();
+  return runBounded(() => preprocessImageForOcrSharpFallback(imageBuffer));
 }
 
 function cleanOcrText(rawText) {
@@ -182,20 +208,27 @@ function createOcrService(options = {}) {
 
     const startedAt = Date.now();
     const preprocessed = await preprocessImageForOcr(imageBuffer);
+    const runBounded =
+      typeof nativeCore.runWithNativeConcurrency === 'function'
+        ? nativeCore.runWithNativeConcurrency
+        : (fn) => fn();
 
-    return enqueue(async () => {
-      const worker = await getWorker();
-      const { data } = await worker.recognize(preprocessed.buffer);
-      const text = cleanOcrText(data?.text || '');
-      const confidence = Math.max(0, Math.min(100, Math.round(Number(data?.confidence || 0))));
-      return {
-        text,
-        confidence,
-        durationMs: Date.now() - startedAt,
-        darkModeInverted: preprocessed.darkModeInverted,
-        skipped: false,
-      };
-    });
+    return enqueue(() =>
+      runBounded(async () => {
+        const worker = await getWorker();
+        const { data } = await worker.recognize(preprocessed.buffer);
+        const text = cleanOcrText(data?.text || '');
+        const confidence = Math.max(0, Math.min(100, Math.round(Number(data?.confidence || 0))));
+        return {
+          text,
+          confidence,
+          durationMs: Date.now() - startedAt,
+          darkModeInverted: preprocessed.darkModeInverted,
+          engine: preprocessed.engine || 'sharp',
+          skipped: false,
+        };
+      })
+    );
   }
 
   async function terminate() {

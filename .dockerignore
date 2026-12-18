@@ -1,0 +1,24 @@
+# Dependencies & native build artifacts (rebuilt cleanly inside Linux Docker builder)
+node_modules/
+native_core/target/
+native_core/*.node
+native_core/*.dll
+native_core/*.so
+native_core/*.dylib
+
+# Secrets, local databases & runtime state
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# VCS, logs & OS metadata
+.git/
+.gitignore
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

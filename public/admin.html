@@ -4,21 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <script>
-    (function () {
-      var meta = document.querySelector('meta[name="color-scheme"]');
-      var stored = null;
-      try {
-        stored = localStorage.getItem('safeschool_theme');
-      } catch (e) {}
-      var isDark = stored === 'dark' || (stored !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-      document.documentElement.classList.toggle('dark', isDark);
-      document.documentElement.classList.toggle('light', !isDark);
-      if (meta) {
-        meta.content = (stored === 'dark' || stored === 'light') ? stored : 'light dark';
-      }
-    })();
-  </script>
+  <script src="/theme-init.js"></script>
   <meta name="description" content="SafeSchool AI — Cổng Tổ Tư vấn Tâm lý & Quản trị RBAC (Trường THPT Tôn Đức Thắng, Thành phố Đồng Nai).">
   <title>SafeSchool AI — Cổng Tổ Tư vấn &amp; Quản trị RBAC</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
@@ -346,6 +332,21 @@
                       <img id="cd-evidence-img" src="" alt="Ảnh chụp màn hình đính kèm trong hồ sơ">
                       <span>Phóng to ảnh bằng chứng</span>
                     </button>
+                  </div>
+
+                  <div id="cd-forensics-wrap" class="forensics-card" hidden>
+                    <div class="forensics-card-head">
+                      <div class="forensics-title-wrap">
+                        <i data-lucide="shield-alert" aria-hidden="true"></i>
+                        <h4>Giám định tính xác thực ảnh (Local Forensics)</h4>
+                      </div>
+                      <span id="cd-forensics-score-pill" class="forensics-score-pill">100/100</span>
+                    </div>
+                    <div id="cd-forensics-warning" class="forensics-warning-banner" role="status" hidden>
+                      <i data-lucide="triangle-alert" aria-hidden="true"></i>
+                      <span>Cảnh báo: Ảnh bằng chứng có dấu hiệu AI tạo hoặc chỉnh sửa. Hệ thống vẫn giữ nguyên ảnh phục vụ Tổ Tư vấn đối chiếu.</span>
+                    </div>
+                    <ul id="cd-forensics-reasons" class="forensics-reasons-list" hidden></ul>
                   </div>
                 </div>
 

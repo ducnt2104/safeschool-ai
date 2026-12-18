@@ -1101,10 +1101,15 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   assert.equal(ctx.capturedCalls.analyze.length, 3);
 
   // 4. IMAGE_EXACT với student_note Mức 3 theo sau bởi cùng ảnh + student_note rỗng KHÔNG thừa hưởng Mức 3
+  const exactImgSvg = Buffer.from(
+    '<svg width="320" height="120" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#ffffff"/><rect x="16" y="16" width="288" height="88" rx="8" fill="#f1f5f9" stroke="#0f172a" stroke-width="2"/><text x="28" y="54" font-family="Arial, sans-serif" font-size="20" font-weight="bold" fill="#0f172a">Bang chung chup man hinh</text><text x="28" y="86" font-family="Arial, sans-serif" font-size="16" fill="#0f766e">SafeSchool AI Quality Gate OK</text></svg>'
+  );
+  const exactPngDataUrl = `data:image/png;base64,${(await sharp(exactImgSvg).png().toBuffer()).toString('base64')}`;
+
   const imgR1 = await ctx.request('/api/reports', {
     method: 'POST',
     body: {
-      imageDataUrl: SAMPLE_PNG_DATA_URL,
+      imageDataUrl: exactPngDataUrl,
       student_note: 'Bạn dọa giết em trong tin nhắn này',
     },
   });
@@ -1115,7 +1120,7 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   const imgR2 = await ctx.request('/api/reports', {
     method: 'POST',
     body: {
-      imageDataUrl: SAMPLE_PNG_DATA_URL,
+      imageDataUrl: exactPngDataUrl,
       student_note: '',
     },
   });
@@ -1128,7 +1133,7 @@ test('Regression: 2-way deduplication with student_note (non-empty <-> empty, in
   const imgR3 = await ctx.request('/api/reports', {
     method: 'POST',
     body: {
-      imageDataUrl: SAMPLE_PNG_DATA_URL,
+      imageDataUrl: exactPngDataUrl,
       student_note: 'Bạn dọa giết em trong tin nhắn này',
     },
   });

@@ -68,6 +68,26 @@ const reportSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+    imagePhash: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    authenticityScore: {
+      type: Number,
+      min: 0,
+      max: 100,
+      default: 100,
+    },
+    suspectedAiOrEdited: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    forensicsReasons: {
+      type: [String],
+      default: [],
+    },
     contentHash: {
       type: String,
       default: '',

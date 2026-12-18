@@ -31,6 +31,13 @@ function sanitizeReport(doc, { includeImage = true } = {}) {
     evidenceImage: includeImage ? obj.evidenceImage || null : undefined,
     imageHash: obj.imageHash || null,
     imagePerceptualHash: obj.imagePerceptualHash || null,
+    imagePhash: obj.imagePhash || null,
+    authenticityScore:
+      obj.authenticityScore !== undefined && obj.authenticityScore !== null
+        ? Number(obj.authenticityScore)
+        : 100,
+    suspectedAiOrEdited: Boolean(obj.suspectedAiOrEdited),
+    forensicsReasons: Array.isArray(obj.forensicsReasons) ? obj.forensicsReasons : [],
     contentHash: obj.contentHash || '',
     isDuplicate: Boolean(obj.isDuplicate),
     duplicateOfTokenId: obj.duplicateOfTokenId || null,
@@ -151,6 +158,15 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         evidenceImage: payload.evidenceImage || null,
         imageHash: payload.imageHash || null,
         imagePerceptualHash: payload.imagePerceptualHash || null,
+        imagePhash: payload.imagePhash || null,
+        authenticityScore: Math.max(
+          0,
+          Math.min(100, Math.round(Number(payload.authenticityScore ?? 100)))
+        ),
+        suspectedAiOrEdited: Boolean(payload.suspectedAiOrEdited),
+        forensicsReasons: Array.isArray(payload.forensicsReasons)
+          ? payload.forensicsReasons.slice(0, 20).map((r) => String(r))
+          : [],
         contentHash: payload.contentHash || '',
         contentTokens: Array.isArray(payload.contentTokens) ? payload.contentTokens.slice(0, 300) : [],
         isDuplicate: Boolean(payload.isDuplicate),
@@ -300,6 +316,10 @@ async function connectMongoDatabase(mongoUri, options = {}) {
             isDuplicate: 1,
             duplicateOfTokenId: 1,
             duplicateReason: 1,
+            imagePhash: 1,
+            authenticityScore: 1,
+            suspectedAiOrEdited: 1,
+            forensicsReasons: 1,
             riskLevel: 1,
             urgentAlert: 1,
             category: 1,
@@ -327,6 +347,13 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         isDuplicate: Boolean(row.isDuplicate),
         duplicateOfTokenId: row.duplicateOfTokenId || null,
         duplicateReason: row.duplicateReason || null,
+        imagePhash: row.imagePhash || null,
+        authenticityScore:
+          row.authenticityScore !== undefined && row.authenticityScore !== null
+            ? Number(row.authenticityScore)
+            : 100,
+        suspectedAiOrEdited: Boolean(row.suspectedAiOrEdited),
+        forensicsReasons: Array.isArray(row.forensicsReasons) ? row.forensicsReasons : [],
         riskLevel: Number(row.riskLevel),
         urgentAlert: Boolean(row.urgentAlert || Number(row.riskLevel) === 3),
         category: row.category,
@@ -353,6 +380,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
           ocrText: 1,
           imageHash: 1,
           imagePerceptualHash: 1,
+          imagePhash: 1,
           contentHash: 1,
           contentTokens: 1,
           riskLevel: 1,
@@ -415,6 +443,14 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         byRisk,
         byCategory,
       };
+    },
+
+    async getDashboardData({ status, riskLevel } = {}) {
+      const [reports, analytics] = await Promise.all([
+        repo.listReportsPrioritized({ status, riskLevel }),
+        repo.getAnalytics(),
+      ]);
+      return { reports, analytics };
     },
 
     // ==================== USER & RBAC MANAGEMENT ====================
@@ -621,7 +657,7 @@ function createMemoryDatabase() {
     throw new Error('Không thể cấp mã tra cứu duy nhất.');
   }
 
-  return {
+  const memRepo = {
     mode: 'memory-mongoose-validated',
 
     async ping() {
@@ -641,6 +677,15 @@ function createMemoryDatabase() {
         evidenceImage: payload.evidenceImage || null,
         imageHash: payload.imageHash || null,
         imagePerceptualHash: payload.imagePerceptualHash || null,
+        imagePhash: payload.imagePhash || null,
+        authenticityScore: Math.max(
+          0,
+          Math.min(100, Math.round(Number(payload.authenticityScore ?? 100)))
+        ),
+        suspectedAiOrEdited: Boolean(payload.suspectedAiOrEdited),
+        forensicsReasons: Array.isArray(payload.forensicsReasons)
+          ? payload.forensicsReasons.slice(0, 20).map((r) => String(r))
+          : [],
         contentHash: payload.contentHash || '',
         contentTokens: Array.isArray(payload.contentTokens) ? payload.contentTokens.slice(0, 300) : [],
         isDuplicate: Boolean(payload.isDuplicate),
@@ -815,6 +860,14 @@ function createMemoryDatabase() {
       };
     },
 
+    async getDashboardData({ status, riskLevel } = {}) {
+      const [dashReports, analytics] = await Promise.all([
+        memRepo.listReportsPrioritized({ status, riskLevel }),
+        memRepo.getAnalytics(),
+      ]);
+      return { reports: dashReports, analytics };
+    },
+
     async seedDefaultSuperAdmin({ username, password, fullName = 'Tổ trưởng Tổ tư vấn' } = {}) {
       for (const u of users.values()) {
         if (u.role === 'SUPER_ADMIN') {
@@ -957,6 +1010,7 @@ function createMemoryDatabase() {
       users.clear();
     },
   };
+  return memRepo;
 }
 
 if (require.main === module) {

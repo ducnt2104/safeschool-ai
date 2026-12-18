@@ -8,7 +8,8 @@
     "dev": "node --watch server.js",
     "db:init": "node database.js",
     "build:css": "tailwindcss -i ./src/tailwind-input.css -o ./public/tailwind.css --minify",
-    "test": "node tests/api.test.js"
+    "build:native": "node native_core/build.js",
+    "test": "node --test tests/api.test.js tests/security_and_core.test.js"
   },
   "engines": {
     "node": ">=22.0.0"
@@ -32,8 +33,10 @@
     "chart.js": "^4.4.8",
     "compression": "^1.8.2",
     "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
     "dotenv": "^16.4.7",
     "express": "^5.1.0",
+    "helmet": "^9.0.0",
     "jsonwebtoken": "^9.0.3",
     "lucide": "^0.511.0",
     "mongoose": "^9.13.6",

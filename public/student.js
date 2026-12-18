@@ -101,9 +101,9 @@
   function optimizeImageFile(file) {
     return new Promise((resolve, reject) => {
       const startedAt = performance.now();
-      const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+      const allowed = ['image/png', 'image/jpeg', 'image/webp'];
       if (!allowed.includes(file.type)) {
-        reject(new Error('Định dạng ảnh không hợp lệ. Vui lòng chọn PNG, JPG, WebP hoặc GIF.'));
+        reject(new Error('Định dạng ảnh không hợp lệ. Chỉ chấp nhận ảnh chụp màn hình PNG, JPG hoặc WebP.'));
         return;
       }
       if (file.size > 8 * 1024 * 1024) {
@@ -134,18 +134,6 @@
             height = img.height || maxDim;
           }
 
-          if (file.type === 'image/gif' && file.size <= 350 * 1024 && Math.max(width, height) <= maxDim) {
-            resolve({
-              dataUrl: rawDataUrl,
-              originalBytes: file.size,
-              optimizedBytes: file.size,
-              width,
-              height,
-              durationMs: Math.max(1, Math.round(performance.now() - startedAt)),
-            });
-            return;
-          }
-
           if (width > maxDim || height > maxDim) {
             const ratio = Math.min(maxDim / width, maxDim / height);
             width = Math.max(1, Math.round(width * ratio));
@@ -168,8 +156,7 @@
           const optimizedBytes = Math.round((outUrl.length - outUrl.indexOf(',') - 1) * 0.75);
           const finalUrl =
             optimizedBytes >= file.size &&
-            Math.max(img.naturalWidth || width, img.naturalHeight || height) <= maxDim &&
-            file.type !== 'image/gif'
+            Math.max(img.naturalWidth || width, img.naturalHeight || height) <= maxDim
               ? rawDataUrl
               : outUrl;
           const finalBytes = finalUrl === rawDataUrl ? file.size : optimizedBytes;
@@ -494,6 +481,14 @@
     state.lastAnalysis = analysis;
     state.lastReport = report;
 
+    const isOffTopic = Boolean(
+      payload.is_off_topic || payload.blocked_by_firewall || analysis?.is_off_topic
+    );
+    const instantBannerEl = document.getElementById('instant-first-aid-banner');
+    if (instantBannerEl && isOffTopic) {
+      instantBannerEl.hidden = true;
+    }
+
     const emptyEl = document.getElementById('analysis-empty-state');
     const contentEl = document.getElementById('analysis-result-content');
     const receiptEl = document.getElementById('ticket-receipt');
@@ -682,6 +677,7 @@
       const imageDataUrl = state.currentImageDataUrl;
       const gradeLevel =
         form.querySelector('input[name="grade_level"]:checked')?.value || 'ANONYMOUS';
+      const hpWebsite = form.querySelector('input[name="hp_website"]')?.value || '';
 
       if (!text && !studentNote && !imageDataUrl) {
         C.setInlineAlert(
@@ -719,7 +715,7 @@
 
       submitBtn.disabled = true;
       loadingEl.hidden = false;
-      updateAnalyzeStage('optimize', 'Đang băm ảnh & kiểm tra chống trùng lặp...', 16);
+      updateAnalyzeStage('optimize', 'Đang kiểm tra chất lượng ảnh, lọc spam & chống trùng lặp...', 16);
 
       const startedAt = performance.now();
       if (elapsedBadge) elapsedBadge.textContent = '0.0s';
@@ -731,6 +727,8 @@
 
       let finalPayload = null;
       let streamErrorMsg = null;
+      let streamErrorCode = '';
+      let streamErrorOffTopic = false;
 
       try {
         await C.streamSseRequest(
@@ -740,6 +738,7 @@
             text,
             student_note: studentNote,
             imageDataUrl,
+            hp_website: hpWebsite,
           },
           (eventName, payload) => {
             if (eventName === 'stage' && payload) {
@@ -750,12 +749,19 @@
               finalPayload = payload;
             } else if (eventName === 'error' && payload) {
               streamErrorMsg = payload.error || 'Không thể hoàn tất phân tích báo cáo.';
+              streamErrorCode = payload.code || '';
+              streamErrorOffTopic = Boolean(payload.is_off_topic || payload.suspected_injection);
             }
           },
           abortCtrl.signal
         );
 
-        if (streamErrorMsg) throw new Error(streamErrorMsg);
+        if (streamErrorMsg) {
+          const sseErr = new Error(streamErrorMsg);
+          sseErr.code = streamErrorCode || 'STREAM_ERROR';
+          sseErr.isOffTopic = streamErrorOffTopic;
+          throw sseErr;
+        }
         if (!finalPayload || !finalPayload.analysis) {
           throw new Error('Luồng xử lý kết thúc nhưng chưa nhận đủ kết quả.');
         }
@@ -779,6 +785,14 @@
         );
       } catch (err) {
         if (err.name !== 'AbortError') {
+          if (
+            instantBanner &&
+            (err.code === 'BOT_DETECTED' ||
+              err.code === 'PROMPT_INJECTION_BLOCKED' ||
+              err.isOffTopic)
+          ) {
+            instantBanner.hidden = true;
+          }
           C.setInlineAlert(errorEl, err.message);
         }
       } finally {
@@ -1065,6 +1079,8 @@
     const sendBtn = document.getElementById('btn-chat-send');
     const input = document.getElementById('chat-input');
     const list = document.getElementById('chat-messages');
+    const hpWebsite =
+      document.querySelector('#chat-form input[name="hp_website"]')?.value || '';
     C.setInlineAlert(errorEl, '');
 
     const text = messageText.trim();
@@ -1087,6 +1103,8 @@
 
     let streamedReply = '';
     let finalPayload = null;
+    let streamErrorMsg = null;
+    let streamErrorCode = '';
 
     try {
       await C.streamSseRequest(
@@ -1095,6 +1113,7 @@
           message: text,
           previousInteractionId: state.chatPreviousInteractionId,
           history: state.chatHistory,
+          hp_website: hpWebsite,
         },
         (eventName, payload) => {
           if (eventName === 'instant' && payload && payload.reply && !streamedReply) {
@@ -1106,27 +1125,46 @@
             list.scrollTop = list.scrollHeight;
           } else if (eventName === 'done' && payload) {
             finalPayload = payload;
+          } else if (eventName === 'error' && payload) {
+            streamErrorMsg = payload.error || 'Không thể gửi tin nhắn lúc này.';
+            streamErrorCode = payload.code || '';
           }
         },
         abortCtrl.signal
       );
+
+      if (streamErrorMsg) {
+        const sseErr = new Error(streamErrorMsg);
+        sseErr.code = streamErrorCode || 'STREAM_ERROR';
+        throw sseErr;
+      }
 
       const finalText = (finalPayload && finalPayload.reply) || streamedReply || instantClient.message;
       assistantBubble.classList.remove('chat-streaming-cursor');
       C.renderFormattedAssistantText(assistantBubble, finalText);
       list.scrollTop = list.scrollHeight;
 
-      state.chatHistory.push({ role: 'user', text });
-      state.chatHistory.push({ role: 'assistant', text: finalText });
-      if (state.chatHistory.length > 16) {
-        state.chatHistory = state.chatHistory.slice(-16);
-      }
-      if (finalPayload && finalPayload.interactionId) {
-        state.chatPreviousInteractionId = finalPayload.interactionId;
+      const isBlockedOrOffTopic = Boolean(
+        finalPayload && (finalPayload.is_off_topic || finalPayload.blocked_by_firewall)
+      );
+      if (isBlockedOrOffTopic) {
+        assistantBubble.classList.add('is-guard-refusal');
+      } else {
+        state.chatHistory.push({ role: 'user', text });
+        state.chatHistory.push({ role: 'assistant', text: finalText });
+        if (state.chatHistory.length > 16) {
+          state.chatHistory = state.chatHistory.slice(-16);
+        }
+        if (finalPayload && finalPayload.interactionId) {
+          state.chatPreviousInteractionId = finalPayload.interactionId;
+        }
       }
     } catch (err) {
       assistantBubble.classList.remove('chat-streaming-cursor');
       if (err.name !== 'AbortError') {
+        if (!streamedReply && !finalPayload) {
+          assistantBubble.remove();
+        }
         C.setInlineAlert(errorEl, err.message);
       }
     } finally {
