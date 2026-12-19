@@ -49,7 +49,7 @@ const AI_META_MARKERS = [
 ];
 
 const AI_TRAILING_MARKERS = AI_META_MARKERS.filter(([needle]) => needle.length >= 6).concat([
-  ['parameters', "Phát hiện chunk 'parameters' đặc trưng của ảnh sinh AI"],
+  ['parameters', 'Phát hiện dấu hiệu ảnh được tạo bằng công cụ AI'],
 ]);
 
 let activeWorkers = 0;
@@ -215,7 +215,7 @@ function scanContainerMetadataFallback(buf, fmt, reasons) {
             .toLowerCase();
           if (kw === 'parameters' || kw === 'prompt' || kw === 'workflow') {
             hit = true;
-            const msg = `Phát hiện PNG metadata chunk '${kw}' đặc trưng ảnh AI`;
+            const msg = 'Phát hiện thông tin gốc bất thường đặc trưng ảnh do AI tạo';
             if (!reasons.includes(msg)) reasons.push(msg);
           }
         }
@@ -1423,7 +1423,7 @@ function analyzeLocalTriage(text) {
   } else if (isInjection) {
     riskLevel = 1;
     confidenceScore = 95;
-    categoryHint = 'Yêu cầu ngoài phạm vi / Nghi ngờ Prompt Injection';
+    categoryHint = 'Nội dung ngoài phạm vi hỗ trợ';
   }
 
   const elapsedUs = Number((process.hrtime.bigint() - startedNs) / 1000n);

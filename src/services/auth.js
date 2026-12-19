@@ -228,7 +228,7 @@ function createAuthMiddleware(db, jwtSecret) {
       return res.status(401).json({
         ok: false,
         code: 'UNAUTHORIZED',
-        error: 'Token xác thực không hợp lệ hoặc đã hết hạn.',
+        error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn.',
       });
     }
 

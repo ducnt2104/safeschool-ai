@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <script src="/theme-init.js"></script>
-  <meta name="description" content="SafeSchool AI (Lá chắn Số Học đường) — Cổng Học sinh 100% Ẩn danh: Phân tích bắt nạt mạng, Local OCR, Sơ cứu tâm lý 24/7 và Tư vấn học đường.">
+  <meta name="description" content="SafeSchool AI (Lá chắn Số Học đường) — Cổng Học sinh Ẩn danh: Hỗ trợ ứng phó bắt nạt mạng, đọc nội dung ảnh chụp màn hình, sơ cứu tâm lý 24/7 và tư vấn học đường.">
   <title>SafeSchool AI — Cổng Học sinh Ẩn danh | Lá chắn Số Học đường</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="shortcut icon" href="/favicon.svg">
@@ -83,16 +83,15 @@
 
   <main id="main-content" class="main-shell" tabindex="-1">
     <div class="container">
-      <!-- Banner cam kết Zero-Identity -->
+      <!-- Banner cam kết ẩn danh -->
       <section class="trust-banner" role="region" aria-label="Cam kết bảo mật danh tính">
         <div class="trust-banner-icon" aria-hidden="true">
           <i data-lucide="lock"></i>
         </div>
         <div class="trust-banner-body">
-          <h1>Không cần đăng nhập · Bảo vệ danh tính 100%</h1>
+          <h1>Không cần đăng nhập · Ẩn danh 100%</h1>
           <p>
-            <strong>Zero-Identity:</strong> Hệ thống tuyệt đối KHÔNG thu thập tên thật, SĐT, email hay địa chỉ IP.
-            Ảnh chụp màn hình được đọc chữ cục bộ (Local OCR) trên máy chủ và phân tích 3 cấp độ rủi ro (<code id="header-model-badge">gemini-3.5-flash-lite</code>).
+            Hệ thống không thu thập tên thật, số điện thoại hay bất kỳ thông tin cá nhân nào của bạn. Mọi hình ảnh và chia sẻ đều được bảo mật tuyệt đối để hỗ trợ kịp thời.
           </p>
         </div>
         <div class="trust-hotline">
@@ -114,15 +113,15 @@
       <div class="student-tabs" role="tablist" aria-label="Các công cụ hỗ trợ học sinh">
         <button type="button" role="tab" id="tab-analyzer" class="tab-btn is-active" aria-selected="true" aria-controls="panel-analyzer">
           <i data-lucide="shield-plus" aria-hidden="true"></i>
-          <span>1. Gửi Báo cáo &amp; Sơ cứu AI</span>
+          <span>1. Gửi báo cáo &amp; Sơ cứu ngay</span>
         </button>
         <button type="button" role="tab" id="tab-tracker" class="tab-btn" aria-selected="false" aria-controls="panel-tracker" tabindex="-1">
           <i data-lucide="messages-square" aria-hidden="true"></i>
-          <span>2. Tra cứu Token ID &amp; Chat 2 chiều</span>
+          <span>2. Tra cứu mã hồ sơ &amp; Nhắn tin</span>
         </button>
         <button type="button" role="tab" id="tab-handbook" class="tab-btn" aria-selected="false" aria-controls="panel-handbook" tabindex="-1">
           <i data-lucide="heart-pulse" aria-hidden="true"></i>
-          <span>3. Trợ lý Sơ cứu 24/7 &amp; Cẩm nang</span>
+          <span>3. Trợ lý tâm lý 24/7 &amp; Cẩm nang</span>
         </button>
         <button type="button" role="tab" id="tab-calm-toolkit" class="tab-btn" aria-selected="false" aria-controls="panel-calm-toolkit" tabindex="-1">
           <i data-lucide="sparkles" aria-hidden="true"></i>
@@ -130,14 +129,14 @@
         </button>
       </div>
 
-      <!-- TAB 1: GỬI BÁO CÁO ẨN DANH (OCR + LỌC TRÙNG + AI 3 MỨC + CẤP TOKEN ID) -->
+      <!-- TAB 1: GỬI BÁO CÁO ẨN DANH -->
       <div id="panel-analyzer" class="tab-panel" role="tabpanel" aria-labelledby="tab-analyzer">
         <div class="analyzer-grid">
           <!-- Cột nhập liệu -->
           <div class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155]">
             <div class="card-header">
               <h2><i data-lucide="message-square-warning" aria-hidden="true"></i> Gửi báo cáo ẩn danh</h2>
-              <p>Nhập sự việc và/hoặc tải ảnh chụp màn hình. Hệ thống tự động OCR, lọc trùng, phân loại 3 mức độ rủi ro và cấp ngay Mã tra cứu bảo mật.</p>
+              <p>Nhập sự việc hoặc tải ảnh chụp màn hình. Hệ thống sẽ tự động đọc nội dung, đánh giá mức độ khẩn cấp và cấp ngay mã hồ sơ bảo mật.</p>
             </div>
 
             <form id="report-submit-form" novalidate>
@@ -171,7 +170,7 @@
                     <div id="dropzone-empty" class="dropzone-empty">
                       <i data-lucide="image-plus" aria-hidden="true"></i>
                       <p class="dropzone-title">Chạm để chọn ảnh, kéo thả hoặc nhấn <kbd>Ctrl+V</kbd></p>
-                      <span id="dropzone-hint" class="field-hint">Hỗ trợ PNG, JPG, WebP rõ nét (tự động kiểm tra chống mờ/giả mạo) · Local OCR · Tối đa 8MB</span>
+                      <span id="dropzone-hint" class="field-hint">Hỗ trợ ảnh PNG, JPG, WebP rõ nét (tối đa 8MB). Nội dung trong ảnh sẽ được đọc tự động.</span>
                     </div>
                     <div id="dropzone-preview" class="dropzone-preview" hidden>
                       <img id="preview-img" src="" alt="Xem trước ảnh chụp màn hình đính kèm">
@@ -223,9 +222,9 @@
                 </div>
 
                 <div class="form-group form-group-last">
-                  <label for="report-pin">Mã PIN bảo vệ 2 lớp (tùy chọn · 4–6 chữ số)</label>
+                  <label for="report-pin">Mã bảo mật 2 lớp (tùy chọn · 4–6 chữ số)</label>
                   <span id="report-pin-hint" class="field-hint">
-                    Đặt mã PIN nếu bạn muốn yêu cầu nhập thêm PIN khi tra cứu lại hồ sơ trên máy khác. Để trống nếu không dùng PIN.
+                    Đặt mã bảo mật nếu bạn muốn nhập thêm mã khi tra cứu lại hồ sơ trên máy khác. Có thể để trống.
                   </span>
                   <div class="password-input-wrap">
                     <input
@@ -241,7 +240,7 @@
                       aria-describedby="report-pin-hint"
                       placeholder="VD: 2468 (tùy chọn 4–6 chữ số)"
                     >
-                    <button type="button" id="btn-toggle-report-pin" class="btn-icon-toggle" aria-label="Hiện hoặc ẩn mã PIN">
+                    <button type="button" id="btn-toggle-report-pin" class="btn-icon-toggle" aria-label="Hiện hoặc ẩn mã bảo mật">
                       <i data-lucide="eye" aria-hidden="true"></i>
                     </button>
                   </div>
@@ -263,29 +262,29 @@
 
               <div id="analyze-loading" class="loading-bar-wrap" hidden>
                 <div class="loading-stage-head">
-                  <span id="analyze-stage-label" class="loading-label">Đang khởi tạo pipeline OCR &amp; AI...</span>
+                  <span id="analyze-stage-label" class="loading-label">Đang xem xét thông tin...</span>
                   <span id="analyze-elapsed-badge" class="loading-elapsed tabular-nums">0.0s</span>
                 </div>
                 <div class="stage-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="analyze-progress-bar">
                   <div id="analyze-progress-fill" class="stage-progress-fill"></div>
                 </div>
                 <div class="stage-pills" aria-hidden="true">
-                  <span class="stage-pill" data-stage="optimize">1. Kiểm tra ảnh &amp; Lọc trùng</span>
-                  <span class="stage-pill" data-stage="ocr">2. Local OCR</span>
-                  <span class="stage-pill" data-stage="scanning">3. AI 3 Mức</span>
-                  <span class="stage-pill" data-stage="first_aid">4. Cấp Token ID</span>
+                  <span class="stage-pill" data-stage="optimize">1. Kiểm tra thông tin</span>
+                  <span class="stage-pill" data-stage="ocr">2. Đọc nội dung ảnh</span>
+                  <span class="stage-pill" data-stage="scanning">3. Đánh giá mức độ</span>
+                  <span class="stage-pill" data-stage="first_aid">4. Cấp mã hồ sơ</span>
                 </div>
               </div>
             </form>
           </div>
 
-          <!-- Cột Sơ cứu tức thì 0s, Kết quả 3 mức & Biên nhận Token ID -->
+          <!-- Cột hỗ trợ tức thì, kết quả & mã hồ sơ -->
           <div class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155]" id="analysis-result-panel" aria-live="polite">
-            <!-- Sơ cứu tức thì 0 giây chờ đợi -->
+            <!-- Hỗ trợ tức thì trong lúc chờ xem xét -->
             <div id="instant-first-aid-banner" class="instant-first-aid-banner" hidden>
               <div class="instant-fa-head">
                 <i data-lucide="heart-handshake" aria-hidden="true"></i>
-                <strong id="instant-fa-title">Trợ lý Sơ cứu 24/7 đang lắng nghe bạn (0s)</strong>
+                <strong id="instant-fa-title">Trợ lý tâm lý 24/7 đang lắng nghe bạn</strong>
               </div>
               <p id="instant-fa-body"></p>
             </div>
@@ -297,31 +296,31 @@
               </div>
               <h2>Sẵn sàng lắng nghe &amp; bảo vệ bạn</h2>
               <p>
-                Chỉ với 1 lần chạm, SafeSchool AI sẽ tự động thực hiện quy trình bảo vệ khép kín:
+                Chỉ với 1 lần chạm, SafeSchool AI sẽ đồng hành cùng bạn:
               </p>
               <ul class="clean-feature-list">
                 <li>
                   <i data-lucide="scan-text" aria-hidden="true"></i>
-                  <span><strong>Local OCR (Việt + Anh):</strong> Tự động đọc chữ trong ảnh chụp màn hình để tiết kiệm tối đa Token AI.</span>
+                  <span><strong>Tự động đọc ảnh chụp màn hình:</strong> Đọc nội dung chữ tiếng Việt và tiếng Anh trong ảnh để hỗ trợ nhanh chóng.</span>
                 </li>
                 <li>
                   <i data-lucide="gauge" aria-hidden="true"></i>
-                  <span><strong>Phân loại 3 cấp độ rủi ro:</strong> Mức 1 (Thấp), Mức 2 (Trung bình), Mức 3 (Khẩn cấp - Báo động đỏ).</span>
+                  <span><strong>Đánh giá 3 mức độ khẩn cấp:</strong> Mức 1 (Thấp), Mức 2 (Trung bình), Mức 3 (Khẩn cấp - Báo động đỏ).</span>
                 </li>
                 <li>
                   <i data-lucide="key-round" aria-hidden="true"></i>
-                  <span><strong>Mã tra cứu ẩn danh Token ID:</strong> Dùng để theo dõi hồ sơ &amp; chat 2 chiều cùng Thầy/Cô và AI 24/7.</span>
+                  <span><strong>Mã hồ sơ ẩn danh:</strong> Dùng để theo dõi tiến độ và nhắn tin riêng với Thầy/Cô Tổ Tư vấn.</span>
                 </li>
               </ul>
             </div>
 
-            <!-- Kết quả sau phân tích & lưu hồ sơ -->
+            <!-- Kết quả sau xem xét & lưu hồ sơ -->
             <div id="analysis-result-content" class="result-content" hidden>
-              <!-- Thẻ biên nhận Token ID nổi bật trên cùng để học sinh sao chép nhanh -->
+              <!-- Thẻ mã hồ sơ nổi bật -->
               <div id="ticket-receipt" class="ticket-receipt" hidden>
                 <div class="receipt-badge">
                   <i data-lucide="check-check" aria-hidden="true"></i>
-                  <span>Đã tiếp nhận ẩn danh — Lưu Mã Tra Cứu của bạn</span>
+                  <span>Đã tiếp nhận ẩn danh — Lưu mã hồ sơ của bạn</span>
                 </div>
                 <div class="receipt-security-notice" role="note">
                   <i data-lucide="shield-alert" aria-hidden="true"></i>
@@ -338,26 +337,26 @@
                     </div>
                     <p id="receipt-case-meta" class="receipt-case-meta" hidden></p>
                     <p class="receipt-instruction">
-                      Dùng mã này tại tab <strong>Tra cứu &amp; Chat 2 chiều</strong> để đọc phản hồi từ Tổ Tư vấn mà không cần lộ danh tính. Trình duyệt tuyệt đối không lưu lại lịch sử mã.
+                      Dùng mã này tại mục <strong>Tra cứu mã hồ sơ &amp; Nhắn tin</strong> để đọc phản hồi từ Tổ Tư vấn mà không cần lộ danh tính. Trình duyệt không lưu lại mã này.
                     </p>
                   </div>
                   <div class="receipt-qr-box">
-                    <canvas id="receipt-qr-canvas" class="receipt-qr-canvas" width="144" height="144" aria-label="Mã QR chứa Token ID ẩn danh"></canvas>
+                    <canvas id="receipt-qr-canvas" class="receipt-qr-canvas" width="144" height="144" aria-label="Mã QR lưu nhanh mã hồ sơ ẩn danh"></canvas>
                     <span class="receipt-qr-caption">Quét QR lưu nhanh</span>
                   </div>
                 </div>
                 <div class="receipt-actions-grid">
                   <button type="button" id="btn-download-txt" class="btn btn-secondary btn-block">
                     <i data-lucide="file-text" aria-hidden="true"></i>
-                    <span>Tải file (.TXT)</span>
+                    <span>Tải file chữ (.TXT)</span>
                   </button>
                   <button type="button" id="btn-download-receipt" class="btn btn-secondary btn-block">
                     <i data-lucide="download" aria-hidden="true"></i>
-                    <span>Tải thẻ QR (.PNG)</span>
+                    <span>Tải ảnh mã QR (.PNG)</span>
                   </button>
                   <button type="button" id="btn-goto-tracker" class="btn btn-teal-solid btn-block">
                     <i data-lucide="messages-square" aria-hidden="true"></i>
-                    <span>Mở Chat 2 chiều ngay</span>
+                    <span>Nhắn tin với Tổ Tư vấn</span>
                   </button>
                 </div>
               </div>
@@ -380,31 +379,31 @@
                 <div>
                   <strong>BÁO ĐỘNG ĐỎ (Mức 3 — Khẩn cấp):</strong>
                   <p>
-                    Hệ thống đã kích hoạt cảnh báo thời gian thực tới Tổ Tư vấn Nhà trường. Nếu bạn đang gặp nguy hiểm trực tiếp hoặc có ý định tự hại, hãy gọi ngay
+                    Hệ thống đã gửi thông báo khẩn tới Tổ Tư vấn Nhà trường. Nếu bạn đang gặp nguy hiểm trực tiếp hoặc có ý định tự hại, hãy gọi ngay
                     <a href="tel:111">Tổng đài 111</a> (miễn phí 24/7),
                     <a href="tel:113">Công an 113</a> hoặc <a href="tel:0963061414">Ngày Mai 096 306 1414</a>.
                   </p>
                 </div>
               </div>
 
-              <!-- Văn bản trích xuất từ Local OCR / AI Vision (nếu có ảnh) -->
+              <!-- Nội dung đã đọc từ ảnh chụp màn hình -->
               <details id="result-ocr-block" class="summary-disclosure" hidden>
-                <summary>Văn bản đã đọc từ ảnh chụp màn hình (OCR / Vision)</summary>
+                <summary>Nội dung đã đọc từ ảnh chụp màn hình</summary>
                 <div class="disclosure-body">
                   <p id="result-ocr-meta" class="field-hint"></p>
                   <pre id="result-ocr-text" class="ocr-text-pre"></pre>
                   <div class="ocr-quick-actions">
                     <button type="button" id="btn-toggle-ocr-edit" class="btn btn-ghost btn-sm">
                       <i data-lucide="pencil" aria-hidden="true"></i>
-                      <span>Xem / Chỉnh sửa nhanh chữ đọc được</span>
+                      <span>Xem / Sửa nhanh chữ đọc được</span>
                     </button>
                   </div>
                   <div id="ocr-quick-edit-wrap" class="ocr-quick-edit-wrap" hidden>
-                    <label for="ocr-quick-edit-input" class="field-hint">Chỉnh lại từ bị mờ rồi phân tích lại (không gửi lại ảnh nếu đã đủ rõ):</label>
+                    <label for="ocr-quick-edit-input" class="field-hint">Sửa lại từ bị mờ nếu cần để đánh giá chính xác hơn:</label>
                     <textarea id="ocr-quick-edit-input" rows="3" maxlength="4000"></textarea>
                     <button type="button" id="btn-reanalyze-edited-ocr" class="btn btn-secondary btn-sm">
                       <i data-lucide="refresh-cw" aria-hidden="true"></i>
-                      <span>Phân tích lại với chữ vừa sửa</span>
+                      <span>Đánh giá lại với nội dung vừa sửa</span>
                     </button>
                   </div>
                 </div>
@@ -460,17 +459,17 @@
         </div>
       </div>
 
-      <!-- TAB 2: TRA CỨU TOKEN ID & CHAT 2 CHIỀU ẨN DANH -->
+      <!-- TAB 2: TRA CỨU MÃ HỒ SƠ & NHẮN TIN 2 CHIỀU ẨN DANH -->
       <div id="panel-tracker" class="tab-panel" role="tabpanel" aria-labelledby="tab-tracker" hidden>
         <div class="tracker-layout">
           <div class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155] tracker-search-card">
             <h2><i data-lucide="search-check" aria-hidden="true"></i> Tra cứu hồ sơ ẩn danh</h2>
-            <p>Nhập <strong>Token ID</strong> (ví dụ: <code>SS-7K9M-2P4X-8Q3W-5V6R-9N2B</code>) để theo dõi trạng thái xử lý và trò chuyện cùng Tổ Tư vấn &amp; AI.</p>
+            <p>Nhập <strong>mã hồ sơ</strong> (ví dụ: <code>SS-7K9M-2P4X-8Q3W-5V6R-9N2B</code>) để xem tiến độ hỗ trợ và nhắn tin cùng Tổ Tư vấn.</p>
 
             <search>
               <form id="lookup-form" class="lookup-form" novalidate>
                 <div class="form-group">
-                  <label for="lookup-code">Mã tra cứu Token ID</label>
+                  <label for="lookup-code">Mã hồ sơ</label>
                   <input
                     type="text"
                     id="lookup-code"
@@ -487,7 +486,7 @@
                   >
                 </div>
                 <div class="form-group">
-                  <label for="lookup-pin">Mã PIN bảo vệ (nếu có)</label>
+                  <label for="lookup-pin">Mã bảo mật (nếu có)</label>
                   <div class="password-input-wrap">
                     <input
                       type="password"
@@ -498,9 +497,9 @@
                       pattern="\d{4,6}"
                       maxlength="6"
                       autocomplete="off"
-                      placeholder="4–6 chữ số (để trống nếu không cài PIN)"
+                      placeholder="4–6 chữ số (để trống nếu bạn không đặt)"
                     >
-                    <button type="button" id="btn-toggle-lookup-pin" class="btn-icon-toggle" aria-label="Hiện hoặc ẩn mã PIN">
+                    <button type="button" id="btn-toggle-lookup-pin" class="btn-icon-toggle" aria-label="Hiện hoặc ẩn mã bảo mật">
                       <i data-lucide="eye" aria-hidden="true"></i>
                     </button>
                   </div>
@@ -516,7 +515,7 @@
 
             <div class="zero-trace-note-box">
               <i data-lucide="shield-check" aria-hidden="true"></i>
-              <span><strong>Zero-Trace:</strong> Trình duyệt không lưu Token ID hay PIN vào lịch sử hoặc cookie. Đóng tab hoặc nhấn <strong>Thoát nhanh (Esc×2)</strong> để xóa sạch dấu vết.</span>
+              <span><strong>An toàn tuyệt đối:</strong> Trình duyệt không lưu lại mã hồ sơ hay lịch sử truy cập. Bạn có thể đóng trang hoặc nhấn <strong>Thoát nhanh (Esc×2)</strong> bất cứ lúc nào để ẩn toàn bộ nội dung.</span>
             </div>
           </div>
 
@@ -526,7 +525,7 @@
                 <i data-lucide="message-circle-heart"></i>
               </div>
               <h3>Chưa chọn hồ sơ tra cứu</h3>
-              <p>Nhập Token ID của bạn để kiểm tra tiến độ tiếp nhận và nhắn tin ẩn danh 2 chiều cùng Thầy/Cô Tổ Tư vấn.</p>
+              <p>Nhập mã hồ sơ của bạn để kiểm tra tiến độ và nhắn tin ẩn danh cùng Thầy/Cô Tổ Tư vấn.</p>
             </div>
 
             <div id="tracker-detail" class="tracker-detail" hidden>
@@ -547,7 +546,7 @@
                   </button>
                   <button type="button" id="btn-open-student-delete" class="btn btn-danger-outline btn-sm">
                     <i data-lucide="trash-2" aria-hidden="true"></i>
-                    <span>Xóa báo cáo &amp; Hủy mã tra cứu</span>
+                    <span>Xóa báo cáo &amp; Hủy mã hồ sơ</span>
                   </button>
                 </div>
               </div>
@@ -558,7 +557,7 @@
                   <i data-lucide="badge-check" aria-hidden="true"></i>
                   <div>
                     <h3>Tổ Tư vấn đã đánh dấu hồ sơ này ở trạng thái Đã xử lý</h3>
-                    <p>Nếu tình huống vẫn tiếp diễn hoặc bạn cần trao đổi thêm, hãy mở lại ca. Nếu đã ổn, hãy chấm điểm ẩn danh để đóng ca và hủy mã tra cứu bảo vệ bạn.</p>
+                    <p>Nếu tình huống vẫn tiếp diễn hoặc bạn cần trao đổi thêm, hãy mở lại ca. Nếu đã ổn, hãy chấm điểm ẩn danh để đóng hồ sơ và hủy mã hồ sơ bảo vệ bạn.</p>
                   </div>
                 </div>
                 <div class="resolved-banner-actions">
@@ -589,11 +588,11 @@
               </section>
 
               <details class="summary-disclosure">
-                <summary>Xem lại nội dung báo cáo, văn bản OCR &amp; sơ cứu AI</summary>
+                <summary>Xem lại nội dung đã gửi, chữ trong ảnh &amp; lời khuyên ban đầu</summary>
                 <div class="disclosure-body">
                   <p id="tracker-reported-text" class="quoted-report"></p>
                   <div id="tracker-ocr-wrap" hidden>
-                    <p><strong>Văn bản OCR từ ảnh:</strong></p>
+                    <p><strong>Nội dung đọc từ ảnh:</strong></p>
                     <pre id="tracker-ocr-text" class="ocr-text-pre"></pre>
                   </div>
                   <div id="tracker-evidence-wrap" class="evidence-thumb-wrap" hidden>
@@ -602,20 +601,20 @@
                       <span>Phóng to ảnh đính kèm</span>
                     </button>
                   </div>
-                  <p><strong>Sơ cứu AI ban đầu:</strong> <span id="tracker-first-aid"></span></p>
+                  <p><strong>Lời khuyên ban đầu:</strong> <span id="tracker-first-aid"></span></p>
                 </div>
               </details>
 
               <div class="messages-wrap" id="student-messages-list" aria-live="polite" aria-label="Lịch sử trao đổi 2 chiều ẩn danh"></div>
 
               <div id="tracker-chat-locked-alert" class="inline-alert inline-alert-info" role="status" hidden>
-                Cuộc trò chuyện này đã được Tổ Tư vấn tạm khóa để bảo vệ an toàn. Bạn vẫn có thể xem lại phản hồi hoặc dùng Trợ lý Sơ cứu 24/7.
+                Cuộc trò chuyện này đã được Tổ Tư vấn tạm khóa để bảo vệ an toàn. Bạn vẫn có thể xem lại phản hồi hoặc trò chuyện cùng Trợ lý tâm lý 24/7.
               </div>
 
               <form id="student-reply-form" class="reply-form-stack" novalidate>
                 <label class="ai-assist-toggle">
                   <input type="checkbox" id="student-ask-ai-check" checked>
-                  <span>Nhờ Trợ lý AI Sơ cứu 24/7 phản hồi tức thì trong lúc chờ Thầy/Cô</span>
+                  <span>Nhờ Trợ lý tâm lý 24/7 phản hồi ngay trong lúc chờ Thầy/Cô</span>
                 </label>
                 <div class="reply-form">
                   <label for="student-reply-input" class="visually-hidden">Tin nhắn gửi tới Tổ Tư vấn</label>
@@ -625,7 +624,7 @@
                     rows="2"
                     maxlength="4000"
                     enterkeyhint="send"
-                    placeholder="Nhắn ẩn danh tới Tổ Tư vấn hoặc Trợ lý AI (Enter để gửi)..."
+                    placeholder="Nhắn ẩn danh tới Tổ Tư vấn hoặc Trợ lý (Enter để gửi)..."
                     required
                   ></textarea>
                   <button type="submit" id="btn-student-reply" class="btn btn-primary">
@@ -639,14 +638,14 @@
         </div>
       </div>
 
-      <!-- TAB 3: TRỢ LÝ AI SƠ CỨU TÂM LÝ 24/7 (0 GIÂY CHỜ ĐỢI) & CẨM NANG -->
+      <!-- TAB 3: TRỢ LÝ TÂM LÝ 24/7 & CẨM NANG -->
       <div id="panel-handbook" class="tab-panel" role="tabpanel" aria-labelledby="tab-handbook" hidden>
         <div class="handbook-grid">
           <div class="card card-elevated dark:bg-[#1E293B] dark:border-[#334155] chat-card">
             <div class="chat-card-header">
               <div>
-                <h2><i data-lucide="bot-message-square" aria-hidden="true"></i> Trợ lý AI Sơ cứu Tâm lý 24/7</h2>
-                <p>Phản hồi tức thì (0 giây chờ đợi) để lắng nghe, trấn an và hướng dẫn ứng phó ban đầu</p>
+                <h2><i data-lucide="bot-message-square" aria-hidden="true"></i> Trợ lý Tâm lý 24/7</h2>
+                <p>Luôn sẵn sàng lắng nghe, trấn an và hướng dẫn bạn từng bước</p>
               </div>
               <button type="button" id="btn-chat-reset" class="btn btn-secondary btn-sm">
                 <i data-lucide="plus" aria-hidden="true"></i>
@@ -682,7 +681,7 @@
 
             <form id="chat-form" class="reply-form" novalidate>
               <input type="text" name="hp_website" class="hp-trap-field" tabindex="-1" autocomplete="off" aria-hidden="true">
-              <label for="chat-input" class="visually-hidden">Tin nhắn gửi Trợ lý AI Sơ cứu 24/7</label>
+              <label for="chat-input" class="visually-hidden">Tin nhắn gửi Trợ lý tâm lý 24/7</label>
               <textarea
                 id="chat-input"
                 name="message"
@@ -710,10 +709,10 @@
                 <summary>1. Quy trình 4 bước lưu giữ bằng chứng số hợp lệ</summary>
                 <div class="disclosure-body">
                   <ol>
-                    <li><strong>Chụp toàn màn hình:</strong> Giữ nguyên ngày giờ, tên/ID tài khoản người đăng và ngữ cảnh bình luận.</li>
-                    <li><strong>Sao chép liên kết (URL):</strong> Lưu đường dẫn bài viết/trang cá nhân trước khi đối tượng kịp xóa.</li>
+                    <li><strong>Chụp toàn màn hình:</strong> Giữ nguyên ngày giờ, tên tài khoản người đăng và ngữ cảnh bình luận.</li>
+                    <li><strong>Sao chép liên kết bài viết:</strong> Lưu đường dẫn trước khi người đăng kịp xóa.</li>
                     <li><strong>Không đôi co kích động:</strong> Tránh đáp trả bằng lời lẽ xúc phạm ngược lại.</li>
-                    <li><strong>Gửi ngay lên SafeSchool AI:</strong> Hệ thống OCR &amp; mã hóa ẩn danh bảo vệ bạn trước Tổ Tư vấn.</li>
+                    <li><strong>Gửi ngay lên SafeSchool AI:</strong> Hệ thống sẽ tự động đọc nội dung ảnh và bảo mật hoàn toàn khi chuyển tới Tổ Tư vấn.</li>
                   </ol>
                 </div>
               </details>
@@ -762,13 +761,13 @@
         </div>
       </div>
 
-      <!-- TAB 4: GÓC BÌNH TĨNH & TỰ BẢO VỆ (100% CỤC BỘ · 0 TOKEN AI · OFFLINE READY) -->
+      <!-- TAB 4: GÓC BÌNH TĨNH & TỰ BẢO VỆ -->
       <div id="panel-calm-toolkit" class="tab-panel" role="tabpanel" aria-labelledby="tab-calm-toolkit" hidden>
         <section class="calm-hero-banner card card-elevated dark:bg-[#1E293B] dark:border-[#334155]">
           <div class="calm-hero-copy">
             <span class="calm-zero-badge">
               <i data-lucide="wifi-off" aria-hidden="true"></i>
-              <span>Chạy cục bộ 100% · 0 Token AI · Hoạt động cả khi mất mạng</span>
+              <span>Hoạt động ngay trên thiết bị · Dùng được cả khi mất mạng</span>
             </span>
             <h2>Góc Bình Tĩnh &amp; Tự Bảo Vệ Tức Thì</h2>
             <p>
@@ -782,18 +781,18 @@
             </button>
             <button type="button" id="btn-calm-open-tracker" class="btn btn-secondary btn-sm">
               <i data-lucide="key-round" aria-hidden="true"></i>
-              <span>Tra cứu Token ID</span>
+              <span>Tra cứu mã hồ sơ</span>
             </button>
           </div>
         </section>
 
         <div class="calm-toolkit-grid">
-          <!-- Công cụ 1: Bài tập hít thở 4-7-8 SVG 60FPS -->
+          <!-- Công cụ 1: Bài tập hít thở 4-7-8 -->
           <section class="card card-elevated calm-breathing-card dark:bg-[#1E293B] dark:border-[#334155]" aria-labelledby="calm-breathing-heading">
             <div class="card-header">
               <h3 id="calm-breathing-heading">
                 <i data-lucide="wind" aria-hidden="true"></i>
-                Bài tập Hít thở 4-7-8 Hạ Lo Âu (60FPS)
+                Bài tập Hít thở 4-7-8 giúp thư giãn
               </h3>
               <p>Hít vào 4 giây · Giữ hơi 7 giây · Thở ra chậm 8 giây để kích hoạt hệ thần kinh phó giao cảm.</p>
             </div>
@@ -848,7 +847,7 @@
                   <i data-lucide="shield-check" aria-hidden="true"></i>
                   Cẩm nang 3 Bước Xử lý Bắt nạt Mạng tức thì
                 </h3>
-                <p>Thực hiện ngay trên điện thoại không cần kết nối AI.</p>
+                <p>Thực hiện ngay trên điện thoại, không cần kết nối mạng.</p>
               </div>
 
               <div class="calm-accordion-list">
@@ -860,8 +859,8 @@
                   </summary>
                   <div class="calm-accordion-body">
                     <ul>
-                      <li><strong>Chụp toàn màn hình gốc:</strong> Giữ rõ tên tài khoản, đường dẫn (URL), thời gian và toàn bộ nội dung đe dọa/bôi nhọ.</li>
-                      <li><strong>Không chỉnh sửa/cắt ghép:</strong> Ảnh chỉnh sửa hoặc xóa metadata sẽ bị hệ thống kiểm định gắn cờ giảm độ tin cậy bằng chứng.</li>
+                      <li><strong>Chụp toàn màn hình gốc:</strong> Giữ rõ tên tài khoản, đường dẫn bài viết, thời gian và toàn bộ nội dung đe dọa/bôi nhọ.</li>
+                      <li><strong>Không chỉnh sửa/cắt ghép:</strong> Ảnh chỉnh sửa hoặc mất thông tin gốc sẽ khó xác minh hơn khi Tổ Tư vấn hỗ trợ.</li>
                     </ul>
                   </div>
                 </details>
@@ -936,7 +935,7 @@
                 <i data-lucide="school" aria-hidden="true"></i>
                 <div>
                   <strong>Tổ Tư vấn Tâm lý · Trường THPT Tôn Đức Thắng</strong>
-                  <p>Hỗ trợ trực tiếp &amp; ẩn danh tại phòng Tư vấn Tâm lý (xã Tà Lài, Đồng Nai) hoặc qua Mã Token ID.</p>
+                  <p>Hỗ trợ trực tiếp &amp; ẩn danh tại phòng Tư vấn Tâm lý (xã Tà Lài, Đồng Nai) hoặc qua mã hồ sơ.</p>
                 </div>
               </div>
             </section>
@@ -988,7 +987,7 @@
         <strong>SafeSchool AI (Lá chắn Số Học đường)</strong> — Team Victer - DNT (Nguyễn Tiến Đức) · Trường THPT Tôn Đức Thắng, xã Tà Lài, Thành phố Đồng Nai.
       </p>
       <p>
-        <a href="/admin">Cổng Tổ Tư vấn &amp; Quản trị (RBAC)</a>
+        <a href="/admin">Cổng Tổ Tư vấn &amp; Nhà trường</a>
       </p>
     </div>
   </footer>
@@ -1073,7 +1072,7 @@
 
         <div class="privacy-shred-warning" role="note">
           <i data-lucide="shield-alert" aria-hidden="true"></i>
-          <span><strong>Cảnh báo bảo mật:</strong> Sau khi gửi đánh giá, đoạn chat và mã tra cứu này sẽ tự động xóa khỏi cổng công khai để bảo vệ an toàn tuyệt đối cho bạn.</span>
+          <span><strong>Lưu ý bảo mật:</strong> Sau khi gửi đánh giá, đoạn chat và mã hồ sơ này sẽ tự động xóa khỏi trang tra cứu để bảo vệ bạn.</span>
         </div>
 
         <div id="fb-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
@@ -1086,10 +1085,10 @@
     </div>
   </dialog>
 
-  <!-- Modal Xác nhận 2 bước Xóa báo cáo & Hủy mã tra cứu -->
+  <!-- Modal Xác nhận 2 bước Xóa báo cáo & Hủy mã hồ sơ -->
   <dialog id="student-delete-dialog" class="modal-dialog modal-sm" closedby="any" aria-labelledby="sdel-dialog-title">
     <div class="dialog-header">
-      <h2 id="sdel-dialog-title"><i data-lucide="shield-off" aria-hidden="true"></i> Xóa báo cáo &amp; Hủy mã tra cứu</h2>
+      <h2 id="sdel-dialog-title"><i data-lucide="shield-off" aria-hidden="true"></i> Xóa báo cáo &amp; Hủy mã hồ sơ</h2>
       <button type="button" class="dialog-close-btn" command="close" commandfor="student-delete-dialog" aria-label="Đóng hộp thoại">
         <i data-lucide="x" aria-hidden="true"></i>
       </button>
@@ -1097,16 +1096,16 @@
     <div class="dialog-body">
       <div class="privacy-shred-warning" role="alert">
         <i data-lucide="alert-triangle" aria-hidden="true"></i>
-        <span><strong>Lưu ý không thể hoàn tác:</strong> Khi xác nhận, toàn bộ đoạn chat sẽ biến mất khỏi cổng tra cứu và Token ID cũ sẽ bị hủy vĩnh viễn không ai có thể tra lại. Bằng chứng vẫn được niêm phong mã hóa an toàn để bảo vệ bạn khi cần thiết.</span>
+        <span><strong>Lưu ý không thể hoàn tác:</strong> Khi xác nhận, toàn bộ đoạn chat sẽ biến mất khỏi trang tra cứu và mã hồ sơ cũ sẽ bị hủy vĩnh viễn không ai có thể tra lại. Bằng chứng vẫn được niêm phong an toàn để bảo vệ bạn khi cần thiết.</span>
       </div>
       <form id="student-delete-form" novalidate>
         <div class="form-group">
           <label for="sdel-reason-input">Lý do ngắn (tùy chọn)</label>
-          <input type="text" id="sdel-reason-input" maxlength="300" placeholder="VD: Đã giải quyết xong / Muốn xóa dấu vết khỏi thiết bị">
+          <input type="text" id="sdel-reason-input" maxlength="300" placeholder="VD: Đã giải quyết xong / Muốn xóa khỏi thiết bị">
         </div>
         <label class="confirm-checkbox-row">
           <input type="checkbox" id="sdel-confirm-check" required>
-          <span>Mình hiểu rằng Token ID cũ sẽ bị hủy vĩnh viễn và không thể tự mở lại đoạn chat này.</span>
+          <span>Mình hiểu rằng mã hồ sơ cũ sẽ bị hủy vĩnh viễn và không thể tự mở lại đoạn chat này.</span>
         </label>
         <div id="sdel-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
         <div class="dialog-footer-actions">
@@ -1204,7 +1203,7 @@
         <label class="settings-switch-row" for="setting-snow-toggle">
           <span>
             <strong>Hiệu ứng tuyết rơi nhẹ</strong>
-            <small id="setting-snow-hint" class="field-hint">Tối ưu 60FPS nhẹ pin (tự tạm dừng khi ẩn tab).</small>
+            <small id="setting-snow-hint" class="field-hint">Chuyển động mượt mà, nhẹ pin (tự tạm dừng khi chuyển trang).</small>
           </span>
           <input type="checkbox" id="setting-snow-toggle" class="settings-toggle-input" checked>
         </label>

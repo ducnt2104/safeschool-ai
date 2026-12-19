@@ -814,7 +814,7 @@ function createLocalGuardMiddleware(options = {}) {
             status: 429,
             code: 'SPAM_FLOOD_BLOCKED',
             error:
-              'Bạn đã gửi quá nhiều báo cáo giống nhau liên tiếp. Nếu đã gửi thành công, vui lòng dùng Token ID để tra cứu.',
+              'Bạn đã gửi quá nhiều báo cáo giống nhau liên tiếp. Nếu đã gửi thành công, vui lòng dùng mã hồ sơ để tra cứu.',
           };
         }
         return {

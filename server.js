@@ -100,7 +100,7 @@ const ONE_TIME_TOKEN_WARNING =
 const OptionalPinSchema = z
   .string()
   .trim()
-  .refine((v) => v === '' || PIN_REGEX.test(v), 'Mã PIN phải gồm 4 đến 6 chữ số.')
+  .refine((v) => v === '' || PIN_REGEX.test(v), 'Mã bảo mật phải gồm 4 đến 6 chữ số.')
   .optional()
   .nullable()
   .transform((v) => (v ? String(v).trim() : ''));
@@ -132,12 +132,12 @@ const CreateTicketSchema = z.object({
 });
 
 const StudentLookupSchema = z.object({
-  tokenId: z.string().trim().min(5, 'Vui lòng nhập Mã Tra Cứu hợp lệ.').max(64),
+  tokenId: z.string().trim().min(5, 'Vui lòng nhập mã hồ sơ hợp lệ.').max(64),
   pin: z.string().trim().max(16).optional().nullable(),
 });
 
 const StudentMessageSchema = z.object({
-  tokenId: z.string().trim().min(5, 'Vui lòng nhập Mã Tra Cứu hợp lệ.').max(64),
+  tokenId: z.string().trim().min(5, 'Vui lòng nhập mã hồ sơ hợp lệ.').max(64),
   pin: z.string().trim().max(16).optional().nullable(),
   content: z
     .string()
@@ -165,7 +165,7 @@ const StatusUpdateSchema = z.object({
 });
 
 const StudentReopenSchema = z.object({
-  tokenId: z.string().trim().min(5, 'Vui lòng nhập Mã Tra Cứu hợp lệ.').max(64),
+  tokenId: z.string().trim().min(5, 'Vui lòng nhập mã hồ sơ hợp lệ.').max(64),
   pin: z.string().trim().max(16).optional().nullable(),
   content: z
     .string()
@@ -176,7 +176,7 @@ const StudentReopenSchema = z.object({
 });
 
 const StudentFeedbackSchema = z.object({
-  tokenId: z.string().trim().min(5, 'Vui lòng nhập Mã Tra Cứu hợp lệ.').max(64),
+  tokenId: z.string().trim().min(5, 'Vui lòng nhập mã hồ sơ hợp lệ.').max(64),
   pin: z.string().trim().max(16).optional().nullable(),
   rating: z.coerce.number().int().min(1, 'Vui lòng chọn số sao từ 1 đến 5.').max(5),
   criteria: z
@@ -191,11 +191,11 @@ const StudentFeedbackSchema = z.object({
 });
 
 const StudentDeleteSchema = z.object({
-  tokenId: z.string().trim().min(5, 'Vui lòng nhập Mã Tra Cứu hợp lệ.').max(64),
+  tokenId: z.string().trim().min(5, 'Vui lòng nhập mã hồ sơ hợp lệ.').max(64),
   pin: z.string().trim().max(16).optional().nullable(),
   confirm: z
     .boolean()
-    .refine((val) => val === true, 'Vui lòng xác nhận 2 bước để xóa báo cáo & hủy mã tra cứu.'),
+    .refine((val) => val === true, 'Vui lòng xác nhận 2 bước để xóa báo cáo và hủy mã hồ sơ.'),
   reason: z.string().trim().max(400).optional().default(''),
   hp_website: z.string().max(500).optional().default(''),
 });
@@ -382,7 +382,7 @@ function classifyGeminiError(error) {
       status: 503,
       code: 'MISSING_API_KEY',
       message:
-        'Dịch vụ AI trên máy chủ chưa được cấu hình GEMINI_API_KEYS trong tệp .env. Vui lòng liên hệ quản trị viên.',
+        'Hệ thống hỗ trợ đang tạm thời gián đoạn, bạn vui lòng thử lại sau ít giây hoặc gọi Tổng đài 111 nhé.',
     };
   }
 
@@ -397,8 +397,7 @@ function classifyGeminiError(error) {
     return {
       status: 401,
       code: 'INVALID_API_KEY',
-      message:
-        'API Key Google AI Studio không hợp lệ hoặc đã hết hiệu lực. Vui lòng kiểm tra GEMINI_API_KEYS.',
+      message: 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.',
     };
   }
 
@@ -406,8 +405,7 @@ function classifyGeminiError(error) {
     return {
       status: 429,
       code: 'RATE_LIMITED',
-      message:
-        'Tất cả API Key trong pool đều đang chạm giới hạn lượt gọi (Rate Limit/Quota). Vui lòng thử lại sau giây lát.',
+      message: 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.',
     };
   }
 
@@ -421,14 +419,14 @@ function classifyGeminiError(error) {
     return {
       status: 503,
       code: 'AI_BUSY',
-      message: 'Máy chủ Google Gemini AI đang quá tải tạm thời. Vui lòng thử lại sau vài giây.',
+      message: 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.',
     };
   }
 
   return {
     status: status >= 400 && status < 600 ? status : 502,
     code: 'GEMINI_API_ERROR',
-    message: 'Không thể kết nối tới Google AI Studio lúc này. Hệ thống đã kích hoạt lớp dự phòng an toàn.',
+    message: 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.',
   };
 }
 
@@ -635,16 +633,16 @@ function createApp(options = {}) {
       suspected_injection: true,
       summary: STANDARD_REFUSAL_MESSAGE,
       reply: STANDARD_REFUSAL_MESSAGE,
-      category: 'Yêu cầu ngoài phạm vi / Nghi ngờ Prompt Injection',
+      category: 'Nội dung ngoài phạm vi hỗ trợ',
       confidence_score: 100,
-      evidence_excerpt: 'Không áp dụng (yêu cầu ngoài phạm vi hỗ trợ hoặc nghi ngờ can thiệp hệ thống).',
-      detected_signals: 'Hệ thống tường lửa ngữ nghĩa phát hiện nội dung nằm ngoài phạm vi hỗ trợ học đường.',
-      legal_psych_impact: 'SafeSchool AI chỉ hỗ trợ phân tích bắt nạt trực tuyến và sơ cứu tâm lý học đường.',
+      evidence_excerpt: 'Không áp dụng (nội dung ngoài phạm vi hỗ trợ tâm lý học đường).',
+      detected_signals: 'Nội dung không thuộc phạm vi hỗ trợ tâm lý và an toàn học đường.',
+      legal_psych_impact: 'SafeSchool AI chỉ hỗ trợ các tình huống bắt nạt trực tuyến, áp lực và tâm lý học đường.',
       psychological_first_aid: STANDARD_REFUSAL_MESSAGE,
       actionable_steps: [
         'Nếu bạn đang gặp tình huống bị bắt nạt, đe dọa hoặc áp lực tâm lý trên mạng, hãy mô tả sự việc cụ thể để được hỗ trợ.',
-        'Đính kèm ảnh chụp màn hình rõ nét nếu cần phân tích bằng chứng.',
-        'Liên hệ Tổ Tư vấn Nhà trường qua Mã Tra Cứu hoặc Tổng đài 111 khi cần hỗ trợ khẩn cấp.',
+        'Đính kèm ảnh chụp màn hình rõ nét nếu cần xem xét bằng chứng.',
+        'Liên hệ Tổ Tư vấn Nhà trường qua mã hồ sơ hoặc Tổng đài 111 khi cần hỗ trợ khẩn cấp.',
       ],
     };
   }
@@ -896,7 +894,7 @@ function createApp(options = {}) {
               if (typeof onStage === 'function') {
                 onStage(
                   'dedup_hit',
-                  'Phát hiện ảnh trùng lặp — tái sử dụng kết quả phân tích tiết kiệm Token AI...',
+                  'Đã tìm thấy nội dung tương tự — đang hoàn tất kết quả...',
                   95
                 );
               }
@@ -951,7 +949,7 @@ function createApp(options = {}) {
 
       if (!ocrMeta.fromCache && ocrService) {
         if (typeof onStage === 'function') {
-          onStage('ocr', 'Local OCR đang trích xuất văn bản tiếng Việt & Anh từ ảnh...', 38);
+          onStage('ocr', 'Đang đọc nội dung ảnh chụp màn hình...', 38);
         }
         try {
           const ocrRes = await ocrService.extractText(parsedImage.buffer, {
@@ -1073,7 +1071,7 @@ function createApp(options = {}) {
       similarityScore = dupText.similarity;
 
       if (typeof onStage === 'function') {
-        onStage('dedup_hit', 'Phát hiện nội dung trùng lặp — tái sử dụng kết quả phân tích cũ...', 95);
+        onStage('dedup_hit', 'Đã tìm thấy nội dung tương tự — đang hoàn tất kết quả...', 95);
       }
 
       return {
@@ -1174,7 +1172,7 @@ function createApp(options = {}) {
       if (typeof onStage === 'function') {
         onStage(
           'dedup_hit',
-          'Phát hiện ảnh tương đồng cao — tái sử dụng kết quả phân tích tiết kiệm Token AI...',
+          'Đã tìm thấy nội dung tương tự — đang hoàn tất kết quả...',
           95
         );
       }
@@ -1207,7 +1205,7 @@ function createApp(options = {}) {
     const lruHit = hasShortOrEmptyOcrWithImage || needsVisionFallback ? null : getCachedAnalysis(cacheKey);
     if (lruHit) {
       if (typeof onStage === 'function') {
-        onStage('cache_hit', 'Tìm thấy kết quả tức thì từ bộ nhớ đệm SHA-256...', 96);
+        onStage('cache_hit', 'Đang hoàn tất kết quả hỗ trợ...', 96);
       }
       const guardedHit = guardAiAnalysisOutput(lruHit.analysis);
       const isHitFlagged = Boolean(guardedHit.is_off_topic || guardedHit.suspected_injection);
@@ -1241,7 +1239,7 @@ function createApp(options = {}) {
     // Kiểm tra xem có API key hay runner test không
     if (!apiKeyPool.hasKeys() && !hasCustomAiRunner) {
       if (!allowFallback) {
-        const err = new Error('Chưa cấu hình GEMINI_API_KEYS trên máy chủ.');
+        const err = new Error('Hệ thống hỗ trợ chưa sẵn sàng.');
         err.code = 'MISSING_API_KEY';
         err.status = 503;
         throw err;
@@ -1281,15 +1279,13 @@ function createApp(options = {}) {
       if (useVisionFallback) {
         onStage(
           'ocr_vision',
-          'Ảnh tối/chữ nhỏ — AI Vision đang đọc trực tiếp & phân tích trong 1 lượt...',
+          'Đang đọc kỹ hơn hình ảnh để hỗ trợ chính xác...',
           56
         );
       } else {
         onStage(
           'scanning',
-          ocrText
-            ? 'Cloud AI đang phân tích văn bản & nội dung OCR (tiết kiệm 100% Token Vision)...'
-            : 'Cloud AI đang phân tích ngữ cảnh, tiếng lóng & 3 mức độ rủi ro...',
+          'Đang xem xét thông tin và đánh giá mức độ khẩn cấp...',
           62
         );
       }
@@ -1523,7 +1519,7 @@ function createApp(options = {}) {
       return res.status(403).json({
         ok: false,
         code: 'CORS_FORBIDDEN',
-        error: 'Origin không được phép truy cập API này.',
+        error: 'Yêu cầu không được phép.',
       });
     }
     return cors({
@@ -1872,7 +1868,7 @@ function createApp(options = {}) {
 
     sendSseEvent(res, 'stage', {
       step: 'optimize',
-      label: 'Đang kiểm tra mã băm chống trùng lặp & chuẩn bị phân tích...',
+      label: 'Đang kiểm tra thông tin và chuẩn bị hỗ trợ...',
       percent: 18,
       elapsedMs: elapsed(),
     });
@@ -2063,7 +2059,7 @@ function createApp(options = {}) {
   }
 
   const ONE_TIME_TOKEN_WARNING =
-    'Mã bí mật (Secret Token) này CHỈ HIỂN THỊ DUY NHẤT MỘT LẦN và không được lưu trữ nguyên bản trên máy chủ. Hãy lưu lại ngay để tra cứu tiến trình xử lý.';
+    'Hệ thống không lưu mã gốc để bảo vệ bạn, hãy cất giữ cẩn thận. Mã này chỉ hiển thị DUY NHẤT 1 LẦN.';
 
   function buildCreatedReportResponse(report, tokenId) {
     return {
@@ -2299,7 +2295,7 @@ function createApp(options = {}) {
 
     sendSseEvent(res, 'stage', {
       step: 'optimize',
-      label: 'Đang băm ảnh SHA-256 / dHash / pHash & kiểm tra chống trùng lặp...',
+      label: 'Đang kiểm tra hình ảnh và nội dung...',
       percent: 18,
       elapsedMs: elapsed(),
     });
@@ -2322,7 +2318,7 @@ function createApp(options = {}) {
             sentFirstAidStage = true;
             sendSseEvent(res, 'stage', {
               step: 'first_aid',
-              label: 'Đang hoàn tất sơ cứu tâm lý & cấp Mã Bí Mật một lần...',
+              label: 'Đang hoàn tất lời khuyên và cấp mã hồ sơ...',
               percent: 86,
               elapsedMs: elapsed(),
             });
@@ -2360,7 +2356,7 @@ function createApp(options = {}) {
 
       sendSseEvent(res, 'stage', {
         step: 'done',
-        label: 'Hoàn tất phân tích & đã cấp Mã Bí Mật Ẩn Danh (hiển thị 1 lần)',
+        label: 'Hoàn tất xem xét & đã cấp mã hồ sơ ẩn danh (chỉ hiện 1 lần)',
         percent: 100,
         elapsedMs: elapsed(),
       });
@@ -2393,7 +2389,7 @@ function createApp(options = {}) {
         ok: false,
         status: 500,
         code: 'SUBMIT_ERROR',
-        error: 'Không thể lưu báo cáo lúc này, vui lòng thử lại.',
+        error: 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.',
       });
       return res.end();
     }
@@ -2581,7 +2577,7 @@ function createApp(options = {}) {
         ok: false,
         status: 400,
         code: 'INVALID_TOKEN_ID',
-        error: 'Mã bí mật không đúng định dạng (ví dụ: SS-XXXX-XXXX-XXXX-XXXX-XXXX).',
+        error: 'Mã hồ sơ không đúng định dạng (ví dụ: SS-XXXX-XXXX-XXXX-XXXX-XXXX).',
       };
     }
 
@@ -2593,7 +2589,7 @@ function createApp(options = {}) {
         ok: false,
         status: 400,
         code: 'INVALID_TOKEN_ID',
-        error: 'Mã bí mật không hợp lệ.',
+        error: 'Mã hồ sơ không hợp lệ.',
       };
     }
 
@@ -2605,7 +2601,7 @@ function createApp(options = {}) {
         ok: false,
         status: 404,
         code: 'NOT_FOUND',
-        error: 'Mã tra cứu không tồn tại hoặc đã được xóa để bảo vệ quyền riêng tư.',
+        error: 'Mã hồ sơ không tồn tại hoặc đã được xóa để bảo vệ quyền riêng tư.',
       };
     }
 
@@ -2618,7 +2614,7 @@ function createApp(options = {}) {
           status: 401,
           code: 'PIN_REQUIRED',
           requiresPin: true,
-          error: 'Hồ sơ này được bảo vệ bằng mã PIN. Vui lòng nhập mã PIN để xem chi tiết.',
+          error: 'Hồ sơ này được bảo vệ bằng mã bảo mật. Vui lòng nhập mã để xem chi tiết.',
         };
       }
       const pinOk = await verifyPin(pinCandidate, found.pinHash);
@@ -2630,7 +2626,7 @@ function createApp(options = {}) {
           status: 401,
           code: 'INVALID_PIN',
           requiresPin: true,
-          error: 'Mã PIN bảo vệ không chính xác.',
+          error: 'Mã bảo mật không chính xác.',
         };
       }
     }
@@ -3073,7 +3069,7 @@ function createApp(options = {}) {
         caseCode,
         feedback: result.feedback,
         message:
-          'Cảm ơn bạn đã gửi đánh giá! Đoạn chat và mã tra cứu đã bị hủy vĩnh viễn khỏi cổng công khai và niêm phong an toàn.',
+          'Cảm ơn bạn đã gửi đánh giá! Đoạn chat và mã hồ sơ đã được hủy vĩnh viễn khỏi trang tra cứu và niêm phong an toàn.',
       });
     } catch (err) {
       if (err.status) {
@@ -3109,7 +3105,7 @@ function createApp(options = {}) {
         sealedReason: 'STUDENT_DELETED',
         nextStatus: 'DELETED',
         actor: 'STUDENT',
-        reason: cleanReason || 'Học sinh chủ động xóa báo cáo & hủy mã tra cứu',
+        reason: cleanReason || 'Học sinh chủ động xóa báo cáo và hủy mã hồ sơ',
         tokenPepper,
       });
       if (!sealed) {
@@ -3136,7 +3132,7 @@ function createApp(options = {}) {
         tokenShredded: true,
         caseCode,
         message:
-          'Báo cáo đã được xóa khỏi cổng tra cứu, mã tra cứu đã bị hủy vĩnh viễn và bằng chứng được niêm phong an toàn.',
+          'Báo cáo đã được xóa khỏi trang tra cứu, mã hồ sơ đã được hủy vĩnh viễn và bằng chứng được niêm phong an toàn.',
       });
     } catch (err) {
       if (err.status) {
@@ -3822,7 +3818,7 @@ function createApp(options = {}) {
       return res.status(400).json({
         ok: false,
         code: 'VALIDATION_ERROR',
-        error: 'Trạng thái cập nhật không hợp lệ (chỉ nhận NEW, IN_PROGRESS, WAITING_STUDENT, RESOLVED).',
+        error: 'Trạng thái cập nhật không hợp lệ.',
       });
     }
     const cleanReason = sanitizeXssText(parsed.data.reason || '').trim();
@@ -4417,7 +4413,7 @@ function createApp(options = {}) {
       return res.status(400).json({
         ok: false,
         code: 'VALIDATION_ERROR',
-        error: 'Khung thời gian bảng xếp hạng không hợp lệ (week, month, semester, all).',
+        error: 'Khung thời gian bảng xếp hạng không hợp lệ.',
       });
     }
     try {
@@ -4622,7 +4618,7 @@ function createApp(options = {}) {
         return res.status(400).json({
           ok: false,
           code: 'INVALID_USER_ID',
-          error: 'ID tài khoản không đúng định dạng.',
+          error: 'Mã tài khoản không đúng định dạng.',
         });
       }
 
@@ -4692,7 +4688,7 @@ function createApp(options = {}) {
         return res.status(400).json({
           ok: false,
           code: 'INVALID_USER_ID',
-          error: 'ID tài khoản không đúng định dạng.',
+          error: 'Mã tài khoản không đúng định dạng.',
         });
       }
 
@@ -4748,7 +4744,7 @@ function createApp(options = {}) {
         return res.status(400).json({
           ok: false,
           code: 'INVALID_USER_ID',
-          error: 'ID tài khoản không đúng định dạng.',
+          error: 'Mã tài khoản không đúng định dạng.',
         });
       }
 
@@ -4783,7 +4779,7 @@ function createApp(options = {}) {
         return res.status(400).json({
           ok: false,
           code: 'INVALID_USER_ID',
-          error: 'ID tài khoản không đúng định dạng.',
+          error: 'Mã tài khoản không đúng định dạng.',
         });
       }
 
@@ -4835,7 +4831,7 @@ function createApp(options = {}) {
         return res.status(400).json({
           ok: false,
           code: 'VALIDATION_ERROR',
-          error: 'Tham số truy vấn nhật ký kiểm toán không hợp lệ.',
+          error: 'Bộ lọc nhật ký hoạt động không hợp lệ.',
         });
       }
       try {
@@ -5013,7 +5009,7 @@ function createApp(options = {}) {
     res.status(404).json({
       ok: false,
       code: 'NOT_FOUND',
-      error: 'Endpoint không tồn tại.',
+      error: 'Không tìm thấy đường dẫn yêu cầu.',
     });
   });
 
@@ -5038,12 +5034,12 @@ function createApp(options = {}) {
       return res.status(400).json({
         ok: false,
         code: 'INVALID_JSON',
-        error: 'Dữ liệu JSON gửi lên không đúng định dạng.',
+        error: 'Dữ liệu gửi lên không đúng định dạng.',
       });
     }
     const status = Number(err?.status || err?.statusCode || 500);
     const isProdEnv = process.env.NODE_ENV === 'production';
-    let safeMessage = 'Đã xảy ra lỗi hệ thống. Vui lòng thử lại.';
+    let safeMessage = 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.';
     if (status >= 400 && status < 500 && err?.message) {
       const rawMsg = String(err.message);
       const leaksInternal =
@@ -5057,7 +5053,7 @@ function createApp(options = {}) {
     return res.status(status >= 400 && status < 600 ? status : 500).json({
       ok: false,
       code: status >= 500 ? 'INTERNAL_ERROR' : err?.code || 'REQUEST_ERROR',
-      error: status >= 500 ? 'Đã xảy ra lỗi hệ thống. Vui lòng thử lại.' : safeMessage,
+      error: status >= 500 ? 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.' : safeMessage,
     });
   });
 
@@ -5075,8 +5071,15 @@ function createApp(options = {}) {
 }
 
 async function startServer() {
+  const bootStartedAt = Date.now();
   const PORT = Number(process.env.PORT || 3000);
+  if (!Number.isInteger(PORT) || PORT <= 0 || PORT > 65535) {
+    throw new Error(`Giá trị PORT không hợp lệ: "${process.env.PORT}"`);
+  }
+  const HOST = String(process.env.HOST || '0.0.0.0').trim() || '0.0.0.0';
+
   const db = await connectMongoDatabase(process.env.MONGODB_URI);
+  const dbReadyMs = Date.now() - bootStartedAt;
 
   const seedResult = await db.seedDefaultSuperAdmin({
     username: process.env.DEFAULT_ADMIN_USER,
@@ -5096,16 +5099,57 @@ async function startServer() {
   const { app, ocrService, localGuard, lookupLimiter, analyzeCache, drainBackgroundTasks } =
     createApp({ db });
 
-  const server = app.listen(PORT, () => {
-    console.log(
-      `SafeSchool AI đang chạy tại http://localhost:${PORT} | DB: MongoDB | Model: ${resolveDefaultModel()} | API Keys Pool: ${keyCount}`
-    );
-    ocrService?.warmUp?.().catch(() => {});
+  const ocrStatus = ocrService?.getStatus?.() || {};
+  const shouldWarmUpOcr =
+    process.env.OCR_WARMUP_ON_BOOT === 'true' || ocrStatus.backend === 'tesseract-native-cli';
+
+  const server = await new Promise((resolve, reject) => {
+    let settled = false;
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const httpServer = app.listen(PORT, HOST, (listenErr) => {
+      if (settled) return;
+      settled = true;
+      httpServer.removeListener('error', onError);
+      if (listenErr) {
+        reject(listenErr);
+        return;
+      }
+      resolve(httpServer);
+    });
+    httpServer.once('error', onError);
   });
+
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
 
+  server.on('error', (err) => {
+    console.error('[SafeSchool AI] Lỗi HTTP server:', err?.message || err);
+  });
+
+  const addr = server.address();
+  const boundHost = addr && typeof addr === 'object' ? addr.address : HOST;
+  const boundPort = addr && typeof addr === 'object' ? addr.port : PORT;
+  console.log(
+    `SafeSchool AI đang chạy tại http://${boundHost}:${boundPort} | DB: MongoDB (${dbReadyMs}ms) | Model: ${resolveDefaultModel()} | API Keys Pool: ${keyCount} | OCR: ${ocrStatus.backend || 'unknown'}${shouldWarmUpOcr ? ' (warmup)' : ' (lazy)'} | Boot: ${Date.now() - bootStartedAt}ms`
+  );
+
+  if (shouldWarmUpOcr) {
+    ocrService?.warmUp?.().catch(() => {});
+  }
+
+  let isShuttingDown = false;
   const shutdown = async () => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    const forceExitTimer = setTimeout(() => {
+      process.exit(1);
+    }, 8000);
+    forceExitTimer.unref?.();
+
     server.closeAllConnections?.();
     server.close(async () => {
       localGuard?.destroy?.();
@@ -5114,6 +5158,7 @@ async function startServer() {
       await drainBackgroundTasks?.();
       await ocrService.terminate();
       await db.close();
+      clearTimeout(forceExitTimer);
       process.exit(0);
     });
   };

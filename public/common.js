@@ -283,11 +283,11 @@
     try {
       data = await res.json();
     } catch {
-      data = { ok: false, error: 'Phản hồi máy chủ không hợp lệ.' };
+      data = { ok: false, error: 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.' };
     }
 
     if (!res.ok) {
-      const err = new Error(data.error || `Lỗi máy chủ (${res.status})`);
+      const err = new Error(data.error || 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.');
       err.status = res.status;
       err.code = data.code || 'API_ERROR';
       err.retryAfterSeconds = data.retryAfterSeconds;
@@ -310,13 +310,13 @@
 
     const contentType = res.headers.get('content-type') || '';
     if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
-      let data = { error: `Lỗi máy chủ (${res.status})`, code: 'STREAM_ERROR' };
+      let data = { error: 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.', code: 'STREAM_ERROR' };
       try {
         data = await res.json();
       } catch {
         // Keep status message
       }
-      const err = new Error(data.error || `Lỗi máy chủ (${res.status})`);
+      const err = new Error(data.error || 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.');
       err.status = res.status;
       err.code = data.code || 'STREAM_ERROR';
       throw err;
@@ -427,7 +427,7 @@
       empty.className = 'msg-empty-hint';
       empty.textContent =
         viewerRole === 'STUDENT'
-          ? 'Chưa có tin nhắn nào. Bạn có thể gửi lời nhắn ẩn danh để Thầy/Cô Tổ Tư vấn và Trợ lý AI hỗ trợ ngay.'
+          ? 'Chưa có tin nhắn nào. Bạn có thể gửi lời nhắn ẩn danh để Thầy/Cô Tổ Tư vấn và Trợ lý hỗ trợ ngay.'
           : 'Chưa có tin nhắn trao đổi nào. Hãy gửi phản hồi đầu tiên để trấn an và hướng dẫn học sinh.';
       container.appendChild(empty);
       return;
@@ -441,7 +441,7 @@
 
       if (role === 'AI') {
         roleClass = 'is-ai';
-        defaultSender = 'Trợ lý AI Sơ cứu 24/7';
+        defaultSender = 'Trợ lý Tâm lý 24/7';
       } else if (role === 'COUNSELOR') {
         roleClass = 'is-counselor';
         defaultSender = 'Thầy/Cô Tổ Tư vấn';
@@ -605,7 +605,7 @@
     if (snowHint) {
       snowHint.textContent =
         uiTheme === 'christmas'
-          ? 'Tối ưu 60FPS nhẹ pin (tự tạm dừng khi ẩn tab).'
+          ? 'Chuyển động mượt mà, nhẹ pin (tự tạm dừng khi chuyển trang).'
           : 'Chỉ áp dụng khi chọn bộ giao diện Giáng sinh.';
     }
 
@@ -848,16 +848,16 @@
     if (isUrgent) {
       return {
         isUrgent: true,
-        headline: 'Sơ cứu khẩn cấp tức thì (0s) — Bạn không hề đơn độc',
+        headline: 'Hỗ trợ khẩn cấp tức thì — Bạn không hề đơn độc',
         message:
-          'Mạng sống và sự an toàn của bạn là ưu tiên số 1. Đừng làm theo bất kỳ lời đe dọa nào và hãy giữ bình tĩnh hít thở sâu. Nếu đang gặp nguy hiểm trực tiếp hoặc có suy nghĩ tự hại, gọi ngay Tổng đài 111 (24/7) hoặc 113. Tổ Tư vấn sẽ nhận Báo động đỏ ngay khi hồ sơ hoàn tất.',
+          'Mạng sống và sự an toàn của bạn là ưu tiên số 1. Đừng làm theo bất kỳ lời đe dọa nào và hãy giữ bình tĩnh hít thở sâu. Nếu đang gặp nguy hiểm trực tiếp hoặc có suy nghĩ tự hại, gọi ngay Tổng đài 111 (24/7) hoặc 113. Tổ Tư vấn sẽ nhận báo động đỏ ngay khi hồ sơ được gửi.',
       };
     }
     return {
       isUrgent: false,
-      headline: 'Trợ lý Sơ cứu 24/7 đang lắng nghe bạn (0s)',
+      headline: 'Trợ lý tâm lý 24/7 đang lắng nghe bạn',
       message:
-        'Cảm ơn bạn đã dũng cảm chia sẻ. Lỗi không thuộc về bạn — hãy tạm hít sâu 4 giây, giữ 7 giây và thở ra chậm 8 giây trong lúc hệ thống xử lý ảnh OCR và phân tích AI.',
+        'Cảm ơn bạn đã dũng cảm chia sẻ. Lỗi không thuộc về bạn — hãy tạm hít sâu 4 giây, giữ 7 giây và thở ra chậm 8 giây trong lúc hệ thống đọc nội dung và xem xét thông tin.',
     };
   }
 

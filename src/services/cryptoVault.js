@@ -161,7 +161,7 @@ function timingSafeEqualHex(hexA, hexB) {
 async function hashPin(pin) {
   const cleanPin = String(pin ?? '').trim();
   if (!PIN_REGEX.test(cleanPin)) {
-    const err = new Error('Mã PIN phải gồm 4 đến 6 chữ số.');
+    const err = new Error('Mã bảo mật phải gồm 4 đến 6 chữ số.');
     err.status = 400;
     err.code = 'INVALID_PIN';
     throw err;

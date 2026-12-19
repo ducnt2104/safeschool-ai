@@ -985,7 +985,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
     async ping() {
       if (mongoose.connection.readyState !== 1) return false;
       try {
-        await mongoose.connection.db.admin().ping();
+        await mongoose.connection.db.admin().command({ ping: 1 }, { maxTimeMS: 3000 });
         return true;
       } catch {
         return false;
@@ -1992,7 +1992,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         sanitizedMsgs = msgDocs.map((m) => sanitizeMessage(m, { dek, caseCode }));
       } catch (err) {
         decryptionTamper = true;
-        tamperDetail = `Lỗi giải mã AES-256-GCM: ${err.message}`;
+        tamperDetail = 'Không thể xác thực dữ liệu gốc của hồ sơ.';
         sanitizedReport = {
           caseCode: reportDoc.caseCode,
           status: normalizeReportStatus(reportDoc.status, { allowLegacy: true }) || reportDoc.status,
@@ -2016,10 +2016,10 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         });
         if (!integrityValid) {
           tamperDetail =
-            'Mã băm toàn vẹn (SHA-256 Evidence Integrity Hash) không khớp với nội dung hồ sơ/tin nhắn hiện tại.';
+            'Nội dung hồ sơ hoặc tin nhắn không khớp với bản đã niêm phong.';
         }
       } else if (!decryptionTamper) {
-        tamperDetail = 'Hồ sơ chưa có mã băm niêm phong hợp lệ.';
+        tamperDetail = 'Hồ sơ chưa có mã xác thực niêm phong hợp lệ.';
       }
 
       return {
@@ -2032,7 +2032,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
             integrityValid && !decryptionTamper
               ? 'Bằng chứng nguyên vẹn 100%'
               : 'CẢNH BÁO: Phát hiện dấu hiệu can thiệp dữ liệu',
-          detail: tamperDetail || 'Đã xác thực chữ ký băm toàn vẹn SHA-256 và giải mã AES-256-GCM.',
+          detail: tamperDetail || 'Đã xác thực nguyên vẹn và mở xem an toàn.',
           expectedHash: reportDoc.evidenceIntegrityHash || null,
           sealedAt: toIsoOrNull(reportDoc.sealedAt),
           sealedReason: reportDoc.sealedReason || null,
@@ -2168,7 +2168,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
         });
         if (otherActiveAdmins === 0) {
           const err = new Error(
-            'Không thể khóa hoặc hạ quyền Tổ trưởng (SUPER_ADMIN) hoạt động cuối cùng.'
+            'Không thể khóa hoặc hạ quyền tài khoản Tổ trưởng hoạt động cuối cùng.'
           );
           err.status = 400;
           err.code = 'LAST_ADMIN_PROTECTION';
@@ -2290,7 +2290,7 @@ async function connectMongoDatabase(mongoUri, options = {}) {
           role: 'SUPER_ADMIN',
         });
         if (otherAdmins === 0) {
-          const err = new Error('Không thể xóa tài khoản Tổ trưởng (SUPER_ADMIN) cuối cùng.');
+          const err = new Error('Không thể xóa tài khoản Tổ trưởng cuối cùng.');
           err.status = 400;
           err.code = 'LAST_ADMIN_PROTECTION';
           throw err;
@@ -3298,7 +3298,7 @@ function createMemoryDatabase(options = {}) {
         sanitizedMsgs = rawMsgs.map((m) => sanitizeMessage(m, { dek, caseCode }));
       } catch (err) {
         decryptionTamper = true;
-        tamperDetail = `Lỗi giải mã AES-256-GCM: ${err.message}`;
+        tamperDetail = 'Không thể xác thực dữ liệu gốc của hồ sơ.';
         sanitizedReport = {
           caseCode: doc.caseCode,
           status: normalizeReportStatus(doc.status, { allowLegacy: true }) || doc.status,
@@ -3322,10 +3322,10 @@ function createMemoryDatabase(options = {}) {
         });
         if (!integrityValid) {
           tamperDetail =
-            'Mã băm toàn vẹn (SHA-256 Evidence Integrity Hash) không khớp với nội dung hồ sơ/tin nhắn hiện tại.';
+            'Nội dung hồ sơ hoặc tin nhắn không khớp với bản đã niêm phong.';
         }
       } else if (!decryptionTamper) {
-        tamperDetail = 'Hồ sơ chưa có mã băm niêm phong hợp lệ.';
+        tamperDetail = 'Hồ sơ chưa có mã xác thực niêm phong hợp lệ.';
       }
 
       return {
@@ -3338,7 +3338,7 @@ function createMemoryDatabase(options = {}) {
             integrityValid && !decryptionTamper
               ? 'Bằng chứng nguyên vẹn 100%'
               : 'CẢNH BÁO: Phát hiện dấu hiệu can thiệp dữ liệu',
-          detail: tamperDetail || 'Đã xác thực chữ ký băm toàn vẹn SHA-256 và giải mã AES-256-GCM.',
+          detail: tamperDetail || 'Đã xác thực nguyên vẹn và mở xem an toàn.',
           expectedHash: doc.evidenceIntegrityHash || null,
           sealedAt: toIsoOrNull(doc.sealedAt),
           sealedReason: doc.sealedReason || null,
@@ -3449,7 +3449,7 @@ function createMemoryDatabase(options = {}) {
         );
         if (otherActive.length === 0) {
           const err = new Error(
-            'Không thể khóa hoặc hạ quyền Tổ trưởng (SUPER_ADMIN) hoạt động cuối cùng.'
+            'Không thể khóa hoặc hạ quyền tài khoản Tổ trưởng hoạt động cuối cùng.'
           );
           err.status = 400;
           err.code = 'LAST_ADMIN_PROTECTION';
@@ -3564,7 +3564,7 @@ function createMemoryDatabase(options = {}) {
           (other) => other._id !== u._id && other.role === 'SUPER_ADMIN'
         );
         if (otherAdmins.length === 0) {
-          const err = new Error('Không thể xóa tài khoản Tổ trưởng (SUPER_ADMIN) cuối cùng.');
+          const err = new Error('Không thể xóa tài khoản Tổ trưởng cuối cùng.');
           err.status = 400;
           err.code = 'LAST_ADMIN_PROTECTION';
           throw err;

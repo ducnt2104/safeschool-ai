@@ -10,6 +10,11 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: HOST
+        value: "0.0.0.0"
+      # Defer WASM OCR worker warmup until first OCR request (native CLI stays instant)
+      - key: OCR_WARMUP_ON_BOOT
+        value: "false"
       # MongoDB Atlas connection string (set securely in Render Dashboard)
       - key: MONGODB_URI
         sync: false

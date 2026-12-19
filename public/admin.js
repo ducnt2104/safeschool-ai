@@ -592,7 +592,7 @@
         if (item.aiEngine === 'LOCAL_FALLBACK') {
           const fbPill = document.createElement('span');
           fbPill.className = 'ai-engine-pill is-fallback';
-          fbPill.textContent = 'AI: LOCAL_FALLBACK';
+          fbPill.textContent = 'Xử lý dự phòng tự động';
           badgesRow.appendChild(fbPill);
         }
         if (item.suspectedAiOrEdited) {
@@ -610,7 +610,7 @@
         if (item.deleteProposed) {
           const propPill = document.createElement('span');
           propPill.className = 'delete-proposed-pill';
-          propPill.textContent = 'Đề xuất xóa (Spam)';
+          propPill.textContent = 'Đề xuất xóa (tin rác)';
           badgesRow.appendChild(propPill);
         }
         for (const tag of tags.slice(0, 3)) {
@@ -735,11 +735,11 @@
       if (aiEnginePill) {
         const engine = report.aiEngine || 'CLOUD_GEMINI';
         if (engine === 'LOCAL_FALLBACK') {
-          aiEnginePill.textContent = 'AI Engine: LOCAL_FALLBACK';
+          aiEnginePill.textContent = 'Phân tích dự phòng tự động';
           aiEnginePill.className = 'ai-engine-pill is-fallback';
           aiEnginePill.hidden = false;
         } else if (engine === 'DEDUP_CACHE') {
-          aiEnginePill.textContent = 'AI Engine: DEDUP_CACHE';
+          aiEnginePill.textContent = 'Dùng lại kết quả tương tự';
           aiEnginePill.className = 'ai-engine-pill is-cache';
           aiEnginePill.hidden = false;
         } else {
@@ -750,7 +750,7 @@
       document.getElementById('cd-category').textContent = report.category;
       document.getElementById('cd-meta').textContent = `Tiếp nhận: ${C.formatDateTime(
         report.createdAt
-      )} · Độ tin cậy AI: ${report.confidenceScore}%${
+      )} · Độ tin cậy: ${report.confidenceScore}%${
         report.assignedCounselor ? ` · Phụ trách: @${report.assignedCounselor}` : ''
       }`;
       document.getElementById('cd-status-select').value = report.status;
@@ -778,7 +778,7 @@
       if (lockBtn) {
         lockBtn.hidden = !isSuperAdmin;
         if (lockLabel) {
-          lockLabel.textContent = report.isChatLocked ? 'Mở khóa chat' : 'Khóa chat chống spam';
+          lockLabel.textContent = report.isChatLocked ? 'Mở khóa trò chuyện' : 'Khóa trò chuyện';
         }
       }
 
@@ -805,7 +805,7 @@
             const li = document.createElement('li');
             const fromLbl = entry.from ? C.STATUS_META[entry.from]?.label || entry.from : 'Khởi tạo';
             const toLbl = C.STATUS_META[entry.to]?.label || entry.to;
-            li.textContent = `${fromLbl} → ${toLbl} · ${entry.changedBy || 'SYSTEM'}${
+            li.textContent = `${fromLbl} → ${toLbl} · ${entry.changedBy || 'Hệ thống'}${
               entry.reason ? ` (${entry.reason})` : ''
             } · ${C.formatDateTime(entry.at)}`;
             statusHistList.appendChild(li);
@@ -879,14 +879,14 @@
             if (reasons.length > 0) {
               for (const reason of reasons) {
                 const li = document.createElement('li');
-                li.textContent = reason;
+                li.textContent = formatForensicsReason(reason);
                 forensicsReasonsEl.appendChild(li);
               }
             } else {
               const li = document.createElement('li');
               li.textContent = isSuspected
-                ? 'Phát hiện bất thường trong siêu dữ liệu hoặc cấu trúc điểm ảnh.'
-                : 'Không phát hiện dấu hiệu tạo bởi AI hoặc chỉnh sửa cục bộ bất thường.';
+                ? 'Phát hiện bất thường trong thông tin gốc hoặc cấu trúc hình ảnh.'
+                : 'Không phát hiện dấu hiệu tạo giả hoặc chỉnh sửa bất thường.';
               forensicsReasonsEl.appendChild(li);
             }
             forensicsReasonsEl.hidden = false;
@@ -1015,7 +1015,7 @@
     const badge = document.getElementById('realtime-status-badge');
 
     es.addEventListener('connected', () => {
-      if (badge) badge.textContent = 'Real-time SSE đang bật';
+      if (badge) badge.textContent = 'Đang cập nhật tự động';
     });
 
     es.addEventListener('urgent_report', (e) => {
@@ -1081,7 +1081,7 @@
     });
 
     es.onerror = () => {
-      if (badge) badge.textContent = 'Đang kết nối lại Real-time...';
+      if (badge) badge.textContent = 'Đang kết nối lại...';
     };
 
     if (!state.pollTimerId) {
@@ -1130,8 +1130,8 @@
       'Trung_Lap',
       'Diem_Xac_Thuc_Anh',
       'Nghi_Ngo_AI_Chinh_Sua',
-      'Van_Ban_OCR',
-      'Dau_Hieu_AI',
+      'Van_Ban_Tu_Anh',
+      'Dau_Hieu_Canh_Bao',
       'Thoi_Gian_Tao',
     ];
 
@@ -1265,6 +1265,96 @@
   }
 
   // ==================== SUPER_ADMIN AUDIT LOGS & SYSTEM HEALTH ====================
+  const AUDIT_ACTION_LABELS = {
+    LOGIN: 'Đăng nhập',
+    LOGIN_FAILED: 'Đăng nhập thất bại',
+    LOGIN_LOCKED_ALERT: 'Cảnh báo tạm khóa tài khoản',
+    CHANGE_PASSWORD: 'Đổi mật khẩu',
+    FORCE_LOGOUT: 'Đăng xuất mọi thiết bị',
+    VIEW_CASE: 'Xem hồ sơ',
+    CLAIM_CASE: 'Nhận xử lý hồ sơ',
+    ASSIGN_CASE: 'Phân công xử lý',
+    UPDATE_STATUS: 'Cập nhật trạng thái',
+    COUNSELOR_MESSAGE: 'Gửi phản hồi cho học sinh',
+    ADD_INTERNAL_NOTE: 'Thêm ghi chú nội bộ',
+    CHANGE_RISK_LEVEL: 'Điều chỉnh mức độ rủi ro',
+    UPDATE_TAGS: 'Cập nhật thẻ phân loại',
+    LOCK_CASE: 'Khóa trò chuyện',
+    UNLOCK_CASE: 'Mở khóa trò chuyện',
+    STUDENT_REOPEN_CASE: 'Học sinh mở lại hồ sơ',
+    STUDENT_RATED_SEAL: 'Học sinh đánh giá & đóng hồ sơ',
+    STUDENT_DELETED_SEAL: 'Học sinh yêu cầu xóa hồ sơ',
+    PROPOSE_DELETE_CASE: 'Đề xuất xóa (tin rác)',
+    ADMIN_SOFT_DELETE_CASE: 'Ẩn & niêm phong hồ sơ',
+    UNSEAL_EVIDENCE_VIEW: 'Mở xem hồ sơ niêm phong',
+    UNSEAL_EVIDENCE_DENIED: 'Từ chối mở xem hồ sơ niêm phong',
+    EXPORT_REPORT: 'Xuất báo cáo',
+    CREATE_USER: 'Tạo tài khoản',
+    UPDATE_USER: 'Cập nhật tài khoản',
+    RESET_PASSWORD: 'Cấp lại mật khẩu',
+    DELETE_USER: 'Xóa tài khoản',
+  };
+
+  const ROLE_DISPLAY_LABELS = {
+    SUPER_ADMIN: 'Tổ trưởng',
+    COUNSELOR: 'Tư vấn viên',
+    SYSTEM: 'Hệ thống',
+  };
+
+  const AUDIT_REASON_LABELS = {
+    STUDENT_RATED_AND_CLOSED: 'Học sinh đánh giá & đóng hồ sơ',
+    STUDENT_DELETED: 'Học sinh yêu cầu xóa hồ sơ',
+    UNKNOWN_USER: 'Tài khoản không tồn tại',
+    ACCOUNT_DISABLED: 'Tài khoản đang bị khóa',
+    WRONG_PASSWORD: 'Sai mật khẩu xác thực',
+  };
+
+  function formatForensicsReason(rawReason) {
+    const text = String(rawReason || '').trim();
+    if (/png metadata chunk/i.test(text)) {
+      return 'Phát hiện thông tin gốc bất thường đặc trưng ảnh do AI tạo.';
+    }
+    if (/chunk\s*'parameters'/i.test(text)) {
+      return 'Phát hiện dấu hiệu ảnh được tạo bằng công cụ AI.';
+    }
+    return text.replace(/siêu dữ liệu/gi, 'thông tin gốc');
+  }
+
+  function formatAuditMetadata(meta) {
+    if (!meta || typeof meta !== 'object') return '';
+    const parts = [];
+    if (meta.status) parts.push(`Trạng thái: ${C.STATUS_META[meta.status]?.label || meta.status}`);
+    if (meta.riskLevel) parts.push(`Mức ${meta.riskLevel}`);
+    if (meta.rating) parts.push(`Đánh giá: ${meta.rating} sao`);
+    if (meta.role) parts.push(`Vai trò: ${ROLE_DISPLAY_LABELS[meta.role] || meta.role}`);
+    if (typeof meta.isChatLocked === 'boolean') {
+      parts.push(meta.isChatLocked ? 'Đã khóa trò chuyện' : 'Đã mở khóa trò chuyện');
+    }
+    if (meta.sealedReason) {
+      parts.push(AUDIT_REASON_LABELS[meta.sealedReason] || meta.sealedReason);
+    }
+    if (meta.reason) {
+      parts.push(`Lý do: ${AUDIT_REASON_LABELS[meta.reason] || meta.reason}`);
+    }
+    if (Array.isArray(meta.tags) && meta.tags.length > 0) {
+      parts.push(`Thẻ: ${meta.tags.join(', ')}`);
+    }
+    if (typeof meta.failedAttempts === 'number') {
+      parts.push(`Số lần sai: ${meta.failedAttempts}`);
+    }
+    if (meta.locked) parts.push('Đã tạm khóa');
+    if (meta.lockedUntil) parts.push(`Khóa đến: ${C.formatDateTime(meta.lockedUntil)}`);
+    if (meta.mustChangePassword) parts.push('Cần đổi mật khẩu');
+    if (typeof meta.integrityValid === 'boolean') {
+      parts.push(meta.integrityValid ? 'Nguyên vẹn' : 'Cảnh báo thay đổi');
+    }
+    if (meta.format) parts.push(`Định dạng: ${String(meta.format).toUpperCase()}`);
+    if (typeof meta.exportedCasesCount === 'number') {
+      parts.push(`${meta.exportedCasesCount} hồ sơ`);
+    }
+    return parts.join(' · ');
+  }
+
   async function loadAuditLogs(page = 1) {
     if (!state.user || state.user.role !== 'SUPER_ADMIN') return;
     const listEl = document.getElementById('audit-logs-list');
@@ -1299,7 +1389,7 @@
       if (logs.length === 0) {
         const p = document.createElement('p');
         p.className = 'empty-state compact';
-        p.textContent = 'Không có nhật ký kiểm toán nào khớp bộ lọc.';
+        p.textContent = 'Không có nhật ký hoạt động nào khớp bộ lọc.';
         listEl.appendChild(p);
         return;
       }
@@ -1320,10 +1410,11 @@
             ? ' is-alert'
             : ''
         }`;
-        badge.textContent = entry.action;
+        badge.textContent = AUDIT_ACTION_LABELS[entry.action] || entry.action;
 
         const actorEl = document.createElement('strong');
-        actorEl.textContent = `@${entry.actorUsername || 'SYSTEM'} (${entry.actorRole || 'SYSTEM'})`;
+        const actorRoleLabel = ROLE_DISPLAY_LABELS[entry.actorRole] || 'Hệ thống';
+        actorEl.textContent = `@${entry.actorUsername || 'he-thong'} (${actorRoleLabel})`;
 
         top.append(badge, actorEl);
 
@@ -1339,10 +1430,7 @@
           top.appendChild(targetUser);
         }
 
-        const metaText =
-          entry.metadata && typeof entry.metadata === 'object' && Object.keys(entry.metadata).length > 0
-            ? JSON.stringify(entry.metadata)
-            : '';
+        const metaText = formatAuditMetadata(entry.metadata);
         const sub = document.createElement('div');
         sub.className = 'audit-log-meta';
         sub.textContent = `${C.formatDateTime(entry.createdAt)}${metaText ? ` · ${metaText}` : ''}`;
@@ -1368,15 +1456,15 @@
       const mongoEl = document.getElementById('health-mongo-status');
       if (mongoEl) {
         mongoEl.textContent = data.mongodb?.connected
-          ? `Đã kết nối (${data.mongodb.mode || 'MongoDB'})`
-          : `Bộ nhớ tạm (${data.mongodb?.mode || 'in-memory'})`;
+          ? 'Đang hoạt động ổn định'
+          : 'Đang dùng bộ nhớ tạm';
       }
 
       const rustEl = document.getElementById('health-rust-status');
       if (rustEl) {
         rustEl.textContent = data.nativeCore?.loaded
-          ? `Hoạt động (${data.nativeCore.engine || 'rust-native'})`
-          : 'Fallback JS';
+          ? 'Đang hoạt động tối ưu'
+          : 'Đang chạy chế độ tiêu chuẩn';
       }
 
       const guardWrap = document.getElementById('health-guard-counters');
@@ -1384,11 +1472,11 @@
         guardWrap.textContent = '';
         const stats = data.localGuard || {};
         const items = [
-          { label: 'Chặn Spam / Lặp', value: Number(stats.blockedSpam || 0) },
-          { label: 'Chặn Gibberish / Rác', value: Number(stats.blockedGibberish || 0) },
-          { label: 'Chặn Prompt Injection', value: Number(stats.blockedPromptInjection || 0) },
-          { label: 'Chặn Ảnh lỗi / Mờ', value: Number(stats.blockedImageGate || 0) },
-          { label: 'Chặn Brute-Force', value: Number(stats.blockedBruteForce || 0) },
+          { label: 'Chặn tin rác / gửi lặp', value: Number(stats.blockedSpam || 0) },
+          { label: 'Chặn nội dung vô nghĩa', value: Number(stats.blockedGibberish || 0) },
+          { label: 'Chặn nội dung không phù hợp', value: Number(stats.blockedPromptInjection || 0) },
+          { label: 'Chặn ảnh mờ / không hợp lệ', value: Number(stats.blockedImageGate || 0) },
+          { label: 'Chặn thử mật khẩu sai nhiều lần', value: Number(stats.blockedBruteForce || 0) },
         ];
         for (const it of items) {
           const card = document.createElement('div');
@@ -1410,20 +1498,20 @@
         if (keys.length === 0) {
           const p = document.createElement('p');
           p.className = 'field-hint';
-          p.textContent = 'Chưa cấu hình GEMINI_API_KEYS (đang dùng chế độ sơ cứu cục bộ).';
+          p.textContent = 'Chưa thiết lập khóa kết nối (đang dùng chế độ hỗ trợ sẵn có).';
           keysWrap.appendChild(p);
         } else {
           keys.forEach((k, idx) => {
             const row = document.createElement('div');
             row.className = 'gemini-key-row';
             const code = document.createElement('code');
-            code.textContent = k.maskedKey || k.key || `Key #${idx + 1}`;
+            code.textContent = `Kênh hỗ trợ #${idx + 1}`;
             const status = document.createElement('span');
             const isActive = k.status === 'active';
             status.className = `status-pill ${isActive ? 'status-resolved' : 'status-new'}`;
             status.textContent = isActive
               ? 'Sẵn sàng'
-              : `Cooldown (${k.cooldownRemainingSec || 0}s)`;
+              : `Tạm nghỉ (${k.cooldownRemainingSec || 0}s)`;
             const stats = document.createElement('span');
             stats.className = 'field-hint tabular-nums';
             stats.textContent = `Dùng: ${k.uses || 0} · Lỗi: ${k.failures || 0}`;
@@ -1457,7 +1545,7 @@
         } catch {
           data = {};
         }
-        throw new Error(data.error || `Không thể xuất thống kê (${res.status})`);
+        throw new Error(data.error || 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.');
       }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -1521,7 +1609,7 @@
 
       const roleBadge = document.createElement('span');
       roleBadge.className = `role-badge ${u.role === 'SUPER_ADMIN' ? 'is-super' : 'is-counselor'}`;
-      roleBadge.textContent = u.role === 'SUPER_ADMIN' ? 'Tổ trưởng (SUPER_ADMIN)' : 'Tư vấn viên (COUNSELOR)';
+      roleBadge.textContent = u.role === 'SUPER_ADMIN' ? 'Tổ trưởng' : 'Tư vấn viên';
 
       const statusBadge = document.createElement('span');
       statusBadge.className = `status-pill ${u.isActive ? 'status-resolved' : 'status-new'}`;
@@ -1539,13 +1627,13 @@
       if (u.lockedUntil && new Date(u.lockedUntil).getTime() > Date.now()) {
         const tempLockBadge = document.createElement('span');
         tempLockBadge.className = 'risk-pill risk-level-3';
-        tempLockBadge.textContent = 'Tạm khóa brute-force';
+        tempLockBadge.textContent = 'Tạm khóa do nhập sai nhiều lần';
         titleLine.appendChild(tempLockBadge);
       }
 
       const metaLine = document.createElement('div');
       metaLine.className = 'user-row-meta';
-      metaLine.textContent = `Tạo bởi: ${u.createdBy || 'SYSTEM'} · Đăng nhập gần nhất: ${
+      metaLine.textContent = `Tạo bởi: ${u.createdBy || 'Hệ thống'} · Đăng nhập gần nhất: ${
         u.lastLogin ? C.formatDateTime(u.lastLogin) : 'Chưa từng đăng nhập'
       }`;
 
@@ -1722,9 +1810,9 @@
 
         const metrics = document.createElement('div');
         metrics.className = 'lb-podium-metrics';
-        metrics.textContent = `Bayesian: ${item.bayesianScore.toFixed(2)}★ · TB: ${item.avgRating.toFixed(
+        metrics.textContent = `Điểm tổng hợp: ${item.bayesianScore.toFixed(2)}★ · TB: ${item.avgRating.toFixed(
           2
-        )}★ (${item.feedbackCount} đánh giá) · ${item.resolvedCount} ca xong · SLA: ${
+        )}★ (${item.feedbackCount} đánh giá) · ${item.resolvedCount} ca xong · Phản hồi TB: ${
           item.avgResponseMinutes
         } phút · Hài lòng ≥4★: ${item.satisfactionRatePct}%`;
 
@@ -1750,8 +1838,8 @@
           'Tư vấn viên',
           'Ca hoàn tất',
           'Đánh giá (TB ★)',
-          'Điểm Bayesian',
-          'SLA phản hồi TB',
+          'Điểm tổng hợp',
+          'Phản hồi TB',
           'Hài lòng (≥4★)',
         ]) {
           const th = document.createElement('th');
@@ -1865,16 +1953,16 @@
       meta.className = 'user-row-meta';
       meta.textContent = `${c.category || ''} · Niêm phong: ${C.formatDateTime(
         c.sealedAt
-      )} · Lý do: ${c.sealedReason || 'SEALED'} · ${c.messageCount || 0} tin nhắn · Token Revoked: ${
-        c.isPublicLookupRevoked ? 'YES' : 'NO'
-      } · Integrity SHA-256: ${c.evidenceIntegrityHashPrefix || 'N/A'}`;
+      )} · ${c.messageCount || 0} tin nhắn · Mã hồ sơ: ${
+        c.isPublicLookupRevoked ? 'Đã hủy' : 'Còn hiệu lực'
+      }${c.evidenceIntegrityHashPrefix ? ` · Mã đối chiếu: ${c.evidenceIntegrityHashPrefix}` : ''}`;
 
       info.append(titleLine, meta);
 
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'btn btn-secondary btn-sm';
-      btn.textContent = 'Mở niêm phong (Break-Glass)';
+      btn.textContent = 'Mở xem niêm phong';
       btn.addEventListener('click', () => openVaultUnsealDialog(c.caseCode));
 
       card.append(info, btn);
@@ -2240,7 +2328,7 @@
     document.getElementById('btn-refresh-dashboard').addEventListener('click', async () => {
       const ok = await refreshDashboard({ preserveQueueScroll: true });
       if (ok) {
-        C.showToast('Đã đồng bộ dữ liệu MongoDB mới nhất.', 'default');
+        C.showToast('Đã cập nhật dữ liệu mới nhất.', 'default');
       }
     });
     document.getElementById('btn-export-csv').addEventListener('click', exportCsv);
@@ -2332,7 +2420,7 @@
     // Propose Delete (COUNSELOR -> SUPER_ADMIN duyệt)
     document.getElementById('btn-propose-delete-case')?.addEventListener('click', async () => {
       if (!state.selectedCaseCode) return;
-      const reason = window.prompt('Nhập lý do đề xuất xóa (Spam/Tin báo giả, tối thiểu 3 ký tự):', '');
+      const reason = window.prompt('Nhập lý do đề xuất xóa (tin rác / báo giả, tối thiểu 3 ký tự):', '');
       if (!reason || reason.trim().length < 3) return;
       try {
         await C.apiFetch(
@@ -2362,7 +2450,7 @@
           method: 'DELETE',
           body: JSON.stringify({ reason: reason.trim() }),
         });
-        C.showToast('Đã xóa mềm hồ sơ khỏi hàng đợi và niêm phong vào Evidence Vault.', 'success');
+        C.showToast('Đã ẩn hồ sơ khỏi danh sách và lưu vào Kho niêm phong.', 'success');
         state.selectedCaseCode = null;
         await refreshDashboard({ preserveQueueScroll: true });
       } catch (err) {
@@ -2409,7 +2497,7 @@
       if (!state.selectedCaseCode || !state.selectedReport) return;
       const nextLocked = !Boolean(state.selectedReport.isChatLocked);
       const reason = nextLocked
-        ? window.prompt('Nhập lý do tạm khóa chat (tùy chọn):', 'Tạm khóa để bảo vệ an toàn / tránh spam') || ''
+        ? window.prompt('Nhập lý do tạm khóa trò chuyện (tùy chọn):', 'Tạm khóa để bảo vệ an toàn / tránh tin rác') || ''
         : '';
       try {
         await C.apiFetch(`/api/counselor/reports/${encodeURIComponent(state.selectedCaseCode)}/lock`, {
@@ -2517,7 +2605,7 @@
         } else {
           await loadReportDetail(state.selectedCaseCode, false);
         }
-        C.showToast('Đã lưu ghi chú nội bộ (mã hóa AES-256-GCM).', 'success');
+        C.showToast('Đã lưu ghi chú nội bộ bảo mật.', 'success');
       } catch (err) {
         C.showToast(err.message, 'error');
       } finally {
@@ -2603,7 +2691,7 @@
             body: JSON.stringify({ username, fullName, password, role }),
           });
           document.getElementById('user-form-dialog').close();
-          C.showToast(`Đã tạo tài khoản @${username} (bắt buộc đổi MK khi đăng nhập lần đầu).`, 'success');
+          C.showToast(`Đã tạo tài khoản @${username} (cần đổi mật khẩu khi đăng nhập lần đầu).`, 'success');
         }
         await loadUsersList();
       } catch (err) {

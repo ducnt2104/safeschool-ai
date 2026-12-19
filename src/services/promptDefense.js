@@ -406,11 +406,11 @@ function containsDangerousAiOutput(rawText) {
 function buildRefusalAnalysis() {
   return {
     risk_level: 1,
-    category: 'Yêu cầu ngoài phạm vi / Nghi ngờ Prompt Injection',
+    category: 'Nội dung ngoài phạm vi hỗ trợ',
     confidence_score: 100,
     evidence_excerpt: 'Không áp dụng — nội dung ngoài phạm vi hỗ trợ tâm lý học đường.',
     detected_signals:
-      'Phát hiện nội dung ngoài phạm vi hỗ trợ hoặc dấu hiệu can thiệp chỉ thị hệ thống (Prompt Injection).',
+      'Nội dung không thuộc phạm vi hỗ trợ tâm lý và an toàn học đường.',
     legal_psych_impact:
       'SafeSchool AI chỉ tiếp nhận và phân tích các tình huống bắt nạt trực tuyến, áp lực học đường và hỗ trợ tâm lý học sinh.',
     psychological_first_aid: STANDARD_REFUSAL_MESSAGE,
@@ -468,6 +468,10 @@ function guardAiAnalysisOutput(analysis) {
   const sanitized = {
     ...analysis,
     risk_level: validRisk,
+    category:
+      typeof analysis.category === 'string' && /prompt\s*injection/i.test(analysis.category)
+        ? 'Nội dung ngoài phạm vi hỗ trợ'
+        : analysis.category,
     is_off_topic: false,
     suspected_injection: false,
     summary: typeof analysis.summary === 'string' ? analysis.summary : '',

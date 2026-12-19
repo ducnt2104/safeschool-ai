@@ -240,7 +240,7 @@ function applySafetyFloor(analysis, localTriage) {
         ? localTriage.categoryHint
         : analysis.category,
     detected_signals: extraSignals
-      ? `${analysis.detected_signals || ''} [Safety Floor Local Mức ${targetMinLevel}: phát hiện tín hiệu khẩn cấp (${extraSignals})]`.trim()
+      ? `${analysis.detected_signals || ''} (Đã nâng mức ưu tiên hỗ trợ lên Mức ${targetMinLevel} để đảm bảo an toàn: ${extraSignals})`.trim()
       : analysis.detected_signals,
   };
 }
@@ -268,9 +268,9 @@ function buildFallbackAnalysis({ text = '', ocrText = '', triageOverride = null 
         'Thầy cô và SafeSchool AI đang ở ngay đây lắng nghe và bảo vệ em. Mạng sống và sự an toàn của em là quan trọng nhất — lỗi hoàn toàn không thuộc về em. Hãy hít thở sâu và liên hệ ngay người lớn đáng tin cậy hoặc đường dây nóng 111.',
       actionable_steps: [
         'Nếu đang có nguy hiểm trực tiếp hoặc suy nghĩ tự làm hại bản thân, gọi ngay Tổng đài 111 (24/7), Công an 113 hoặc Ngày Mai 096 306 1414.',
-        'Giữ nguyên hiện trạng, chụp toàn màn hình tin nhắn/bình luận kèm ngày giờ, đường dẫn URL và ID tài khoản.',
+        'Giữ nguyên hiện trạng, chụp toàn màn hình tin nhắn/bình luận kèm ngày giờ, đường dẫn bài viết và tên tài khoản.',
         'Chặn liên lạc tức thì, KHÔNG chuyển tiền hay làm theo yêu cầu đe dọa của đối tượng.',
-        'Lưu lại Mã Tra Cứu Ẩn Danh ngay sau khi gửi để Tổ Tư vấn Nhà trường can thiệp khẩn cấp.',
+        'Lưu lại mã hồ sơ ẩn danh ngay sau khi gửi để Tổ Tư vấn Nhà trường can thiệp khẩn cấp.',
       ],
     };
   }
@@ -289,10 +289,10 @@ function buildFallbackAnalysis({ text = '', ocrText = '', triageOverride = null 
       psychological_first_aid:
         'Cảm giác tổn thương hay ấm ức lúc này là hoàn toàn dễ hiểu. Giá trị của em không bao giờ được quyết định bởi những lời công kích thiếu văn minh. Hãy tạm rời màn hình vài phút để bình tâm lại nhé.',
       actionable_steps: [
-        'Chụp đầy đủ màn hình có hiển thị ngày giờ, đường dẫn URL bài viết và tên/ID tài khoản công kích.',
+        'Chụp đầy đủ màn hình có hiển thị ngày giờ, đường dẫn bài viết và tên tài khoản công kích.',
         'Sử dụng tính năng Chặn (Block) và Báo cáo (Report) hành vi quấy rối trên Facebook/Messenger/Zalo/TikTok.',
         'Không đôi co hay đáp trả trong lúc cảm xúc đang căng thẳng để tránh bị cắt ghép ngược.',
-        'Theo dõi phản hồi từ Thầy/Cô Tổ Tư vấn qua Mã Tra Cứu trong vòng 12–24 giờ.',
+        'Theo dõi phản hồi từ Thầy/Cô Tổ Tư vấn qua mã hồ sơ trong vòng 12–24 giờ.',
       ],
     };
   }
@@ -321,19 +321,19 @@ function buildInstantChatFirstAid(message) {
 
   if (riskLevel === 3) {
     return [
-      '**Sơ cứu khẩn cấp tức thì (0s):** Em không hề đơn độc và lỗi không thuộc về em.',
+      '**Hỗ trợ khẩn cấp tức thì:** Em không hề đơn độc và lỗi không thuộc về em.',
       '- **An toàn là số 1:** Nếu đang nguy hiểm hoặc có suy nghĩ tự hại, hãy gọi ngay **Tổng đài 111** (miễn phí 24/7), **Ngày Mai 096 306 1414** hoặc **113**.',
       '- **Không làm theo đe dọa:** Tuyệt đối không chuyển tiền hay gửi thêm ảnh/thông tin; giữ nguyên tin nhắn làm bằng chứng.',
-      '- **Gửi báo cáo ẩn danh:** Nhấn tab *Phân tích & Gửi báo cáo* để Tổ Tư vấn nhận cảnh báo đỏ và hỗ trợ em ngay lập tức.',
+      '- **Gửi báo cáo ẩn danh:** Nhấn tab *1. Gửi báo cáo & Sơ cứu ngay* để Tổ Tư vấn nhận cảnh báo đỏ và hỗ trợ em ngay lập tức.',
     ].join('\n');
   }
 
   if (riskLevel === 2) {
     return [
-      '**Trợ lý Sơ cứu 24/7 đang lắng nghe em:** Hãy tạm dừng đọc các bình luận tiêu cực và hít thở chậm 4-7-8 nhé.',
-      '- **Lưu bằng chứng:** Chụp toàn màn hình có ngày giờ, URL và ID tài khoản công kích.',
+      '**Trợ lý tâm lý 24/7 đang lắng nghe em:** Hãy tạm dừng đọc các bình luận tiêu cực và hít thở chậm 4-7-8 nhé.',
+      '- **Lưu bằng chứng:** Chụp toàn màn hình có ngày giờ, đường dẫn và tên tài khoản công kích.',
       '- **Chặn & Báo cáo:** Bật giới hạn bình luận/tin nhắn người lạ trên Facebook, Zalo, TikTok ngay lúc này.',
-      '- **Kết nối Tổ Tư vấn:** Nếu em đã gửi báo cáo, Thầy/Cô sẽ phản hồi ẩn danh qua mã `SH-` trong 12–24 giờ.',
+      '- **Kết nối Tổ Tư vấn:** Nếu em đã gửi báo cáo, Thầy/Cô sẽ phản hồi ẩn danh qua mã hồ sơ trong 12–24 giờ.',
     ].join('\n');
   }
 

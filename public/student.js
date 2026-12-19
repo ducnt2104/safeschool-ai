@@ -396,7 +396,7 @@
               )
             : 0;
         const dims = optimized.width && optimized.height ? `${optimized.width}×${optimized.height} · ` : '';
-        const darkHint = optimized.isDarkModeHint ? ' · Nền tối (tự đảo màu OCR)' : '';
+        const darkHint = optimized.isDarkModeHint ? ' · Nền tối (tự làm rõ chữ)' : '';
         compressMetaEl.textContent =
           savedPct > 0
             ? `${dims}${C.formatByteSize(optimized.originalBytes)} → ${C.formatByteSize(
@@ -481,7 +481,7 @@
           if (blob) {
             e.preventDefault();
             setAttachedImage(blob);
-            C.showToast('Đã dán ảnh chụp màn hình từ clipboard.', 'success');
+            C.showToast('Đã dán ảnh chụp màn hình.', 'success');
             break;
           }
         }
@@ -756,7 +756,7 @@
     }
 
     if (Number.isFinite(Number(fields.confidence_score))) {
-      document.getElementById('result-confidence').textContent = `Độ tin cậy AI: ${fields.confidence_score}%`;
+      document.getElementById('result-confidence').textContent = `Độ tin cậy: ${fields.confidence_score}%`;
     }
     if (fields.category) {
       document.getElementById('result-category').textContent = fields.category;
@@ -828,14 +828,12 @@
     banner.className = `risk-banner ${risk.cls}`;
     badge.className = `risk-pill ${risk.cls}`;
     badge.textContent = risk.label;
-    confidenceEl.textContent = `Độ tin cậy AI: ${analysis.confidence_score}%`;
+    confidenceEl.textContent = `Độ tin cậy: ${analysis.confidence_score}%`;
     categoryEl.textContent = analysis.category;
 
     if (dedupChip) {
       if (deduplication?.isDuplicate) {
-        dedupChip.textContent = `Tái sử dụng kết quả (${
-          deduplication.duplicateOfCaseCode || deduplication.duplicateOfTokenId || 'Cache'
-        })`;
+        dedupChip.textContent = 'Đã ghi nhận nội dung tương tự';
         dedupChip.hidden = false;
       } else {
         dedupChip.hidden = true;
@@ -844,8 +842,8 @@
 
     if (latencyEl && Number.isFinite(latencyMs)) {
       latencyEl.textContent = cached
-        ? `Tiết kiệm Token · ${latencyMs}ms`
-        : `${(latencyMs / 1000).toFixed(2)}s · ${modelUsed || 'gemini-3.5-flash-lite'}`;
+        ? 'Đã xem xét nhanh'
+        : `Hoàn tất trong ${(latencyMs / 1000).toFixed(1)} giây`;
       latencyEl.hidden = false;
     }
 
@@ -868,15 +866,15 @@
         if (ocrMeta?.fromEdit) {
           ocrMetaEl.textContent = 'Văn bản đã được bạn chỉnh sửa để phân tích lại.';
         } else if (ocrMeta?.visionFallbackUsed) {
-          ocrMetaEl.textContent = `AI Vision + Local OCR · Độ rõ OCR cục bộ ${
-            ocrMeta?.confidence || 0
-          }%${ocrMeta?.darkModeInverted ? ' · Tự động đảo nền tối' : ''}`;
+          ocrMetaEl.textContent = `Đã đọc kỹ hình ảnh${
+            ocrMeta?.darkModeInverted ? ' · Tự điều chỉnh ảnh nền tối' : ''
+          }`;
         } else if (ocrMeta?.fromCache) {
-          ocrMetaEl.textContent = 'Lấy từ bộ nhớ OCR đã xử lý trước đó.';
+          ocrMetaEl.textContent = 'Nội dung được đọc từ ảnh đã kiểm tra trước đó.';
         } else {
-          ocrMetaEl.textContent = `Local OCR (vie+eng) · Độ rõ chữ ${ocrMeta?.confidence || 0}% · ${
-            ocrMeta?.durationMs || 0
-          }ms${ocrMeta?.darkModeInverted ? ' · Tự động đảo nền tối' : ''}`;
+          ocrMetaEl.textContent = `Đã tự động đọc chữ trong ảnh${
+            ocrMeta?.darkModeInverted ? ' · Tự điều chỉnh ảnh nền tối' : ''
+          }`;
         }
       }
       ocrBlock.hidden = false;
@@ -922,8 +920,8 @@
       }
       if (caseMetaEl) {
         if (caseCode) {
-          caseMetaEl.textContent = `Mã hồ sơ Tổ Tư vấn theo dõi: ${caseCode}${
-            report?.hasPin ? ' · Đã bật bảo vệ mã PIN' : ''
+          caseMetaEl.textContent = `Mã tiếp nhận tại Tổ Tư vấn: ${caseCode}${
+            report?.hasPin ? ' · Đã bật mã bảo mật' : ''
           }`;
           caseMetaEl.hidden = false;
         } else {
@@ -957,17 +955,17 @@
     const riskLabel = (C.RISK_META[riskLevel] && C.RISK_META[riskLevel].label) || 'Đang theo dõi';
     const content = [
       'SAFESCHOOL AI — LÁ CHẮN SỐ HỌC ĐƯỜNG',
-      'PHIẾU MÃ TRA CỨU ẨN DANH (CHỈ HIỂN THỊ DUY NHẤT 1 LẦN)',
+      'PHIẾU MÃ HỒ SƠ ẨN DANH (CHỈ HIỂN THỊ DUY NHẤT 1 LẦN)',
       '------------------------------------------------------------',
-      `Token ID bí mật: ${code}`,
-      caseCode ? `Mã hồ sơ nội bộ: ${caseCode}` : null,
-      `Phân loại rủi ro: ${riskLabel}`,
+      `Mã hồ sơ bí mật: ${code}`,
+      caseCode ? `Mã tiếp nhận nội bộ: ${caseCode}` : null,
+      `Mức độ hỗ trợ: ${riskLabel}`,
       `Thời gian tạo: ${C.formatDateTime(new Date().toISOString())}`,
       '',
       'LƯU Ý BẢO MẬT:',
-      '- Hệ thống không lưu Token ID gốc trên máy chủ hoặc trình duyệt.',
-      '- Tuyệt đối không chia sẻ Token ID (và mã PIN nếu có) cho người lạ.',
-      '- Dùng Token ID tại mục "Tra cứu & Chat 2 chiều" để nhắn tin cùng Tổ Tư vấn.',
+      '- Hệ thống không lưu lại mã hồ sơ gốc của bạn.',
+      '- Tuyệt đối không chia sẻ mã hồ sơ (và mã bảo mật nếu có) cho người lạ.',
+      '- Dùng mã hồ sơ tại mục "Tra cứu mã hồ sơ & Nhắn tin" để trò chuyện cùng Tổ Tư vấn.',
       '',
       'Đường dây nóng khẩn cấp 24/7: Tổng đài 111 | Ngày Mai 096 306 1414 | Công an 113',
     ]
@@ -1010,7 +1008,7 @@
 
     ctx.fillStyle = '#CBD5E1';
     ctx.font = '500 17px "Be Vietnam Pro", Arial, sans-serif';
-    ctx.fillText('Thẻ Mã Tra Cứu Ẩn Danh (Zero-Knowledge · Chỉ hiển thị 1 lần)', 56, 114);
+    ctx.fillText('Thẻ Mã Hồ Sơ Ẩn Danh (Chỉ hiển thị 1 lần)', 56, 114);
 
     ctx.fillStyle = 'rgba(15, 118, 110, 0.25)';
     ctx.fillRect(56, 152, 624, 154);
@@ -1020,7 +1018,7 @@
 
     ctx.fillStyle = '#99F6E4';
     ctx.font = '600 16px "Be Vietnam Pro", Arial, sans-serif';
-    ctx.fillText('TOKEN ID BÍ MẬT (KHÔNG LƯU TRÊN MÁY CHỦ):', 80, 194);
+    ctx.fillText('MÃ HỒ SƠ BÍ MẬT (CHỈ BẠN NẮM GIỮ):', 80, 194);
 
     ctx.fillStyle = '#FFFFFF';
     ctx.font = code.length > 28 ? 'bold 23px "JetBrains Mono", monospace' : 'bold 27px "JetBrains Mono", monospace';
@@ -1040,7 +1038,7 @@
         });
         ctx.fillStyle = '#99F6E4';
         ctx.font = '600 14px "Be Vietnam Pro", Arial, sans-serif';
-        ctx.fillText('Quét QR để lưu Token ID', 722, 376);
+        ctx.fillText('Quét QR lưu mã hồ sơ', 722, 376);
       } catch {
         // Fallback without QR
       }
@@ -1117,7 +1115,7 @@
       if (pin && !/^\d{4,6}$/.test(pin)) {
         C.setInlineAlert(
           errorEl,
-          'Mã PIN bảo vệ phải gồm 4 đến 6 chữ số (hoặc để trống nếu không sử dụng PIN).'
+          'Mã bảo mật phải gồm 4 đến 6 chữ số (hoặc để trống nếu không đặt).'
         );
         pinInput?.focus();
         return;
@@ -1150,7 +1148,7 @@
 
       submitBtn.disabled = true;
       loadingEl.hidden = false;
-      updateAnalyzeStage('optimize', 'Đang kiểm tra chất lượng ảnh, lọc spam & chống trùng lặp...', 16);
+      updateAnalyzeStage('optimize', 'Đang kiểm tra hình ảnh và nội dung...', 16);
 
       const startedAt = performance.now();
       if (elapsedBadge) elapsedBadge.textContent = '0.0s';
@@ -1184,7 +1182,7 @@
             } else if (eventName === 'done' && payload && payload.analysis) {
               finalPayload = payload;
             } else if (eventName === 'error' && payload) {
-              streamErrorMsg = payload.error || 'Không thể hoàn tất phân tích báo cáo.';
+              streamErrorMsg = payload.error || 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.';
               streamErrorCode = payload.code || '';
               streamErrorOffTopic = Boolean(payload.is_off_topic || payload.suspected_injection);
             }
@@ -1199,10 +1197,10 @@
           throw sseErr;
         }
         if (!finalPayload || !finalPayload.analysis) {
-          throw new Error('Luồng xử lý kết thúc nhưng chưa nhận đủ kết quả.');
+          throw new Error('Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.');
         }
 
-        updateAnalyzeStage('done', 'Hoàn tất phân tích & đã cấp Mã Tra Cứu Ẩn Danh', 100);
+        updateAnalyzeStage('done', 'Hoàn tất xem xét & đã cấp mã hồ sơ ẩn danh', 100);
         state.lastCreatedPin = pin;
         renderReportOutcome(finalPayload);
 
@@ -1215,7 +1213,7 @@
 
         const tokenId = finalPayload.tokenId || finalPayload.report?.tokenId;
         if (tokenId) {
-          C.showToast(`Đã tiếp nhận ẩn danh! Hãy lưu lại Token ID: ${tokenId}`, 'success');
+          C.showToast(`Đã tiếp nhận ẩn danh! Hãy lưu lại mã hồ sơ: ${tokenId}`, 'success');
         }
         C.announceSR(
           `Đã hoàn tất. ${C.RISK_META[finalPayload.analysis.risk_level]?.label || ''}.`
@@ -1268,7 +1266,7 @@
       if (!code) return;
       try {
         await navigator.clipboard.writeText(code);
-        C.showToast(`Đã sao chép Token ID ${code}`, 'success');
+        C.showToast(`Đã sao chép mã hồ sơ ${code}`, 'success');
       } catch {
         C.showToast(`Mã của bạn là ${code} — hãy lưu lại cẩn thận.`, 'default');
       }
@@ -1328,7 +1326,7 @@
       C.setInlineAlert(errorEl, '');
       reanalyzeOcrBtn.disabled = true;
       loadingEl.hidden = false;
-      updateAnalyzeStage('scanning', 'Đang phân tích lại theo văn bản bạn vừa chỉnh sửa...', 58);
+      updateAnalyzeStage('scanning', 'Đang xem xét lại theo nội dung bạn vừa sửa...', 58);
 
       let reanalyzedPayload = null;
       let errMsg = null;
@@ -1344,7 +1342,7 @@
             } else if (eventName === 'done' && payload?.analysis) {
               reanalyzedPayload = payload;
             } else if (eventName === 'error' && payload) {
-              errMsg = payload.error || 'Không thể phân tích lại lúc này.';
+              errMsg = payload.error || 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.';
             }
           }
         );
@@ -1379,7 +1377,7 @@
             ? copiedTargetLabel
               ? `Đã phân tích lại bản xem trước & chép chữ đã sửa vào ${copiedTargetLabel}. Nếu cần gửi hồ sơ mới theo nội dung này, hãy bấm "Gửi báo cáo ẩn danh & Sơ cứu ngay".`
               : 'Đã cập nhật bản xem trước theo văn bản vừa sửa. Hãy rút gọn bớt nội dung trước khi bấm "Gửi báo cáo ẩn danh & Sơ cứu ngay".'
-            : 'Đã cập nhật phân tích theo văn bản OCR bạn vừa chỉnh.';
+            : 'Đã cập nhật kết quả theo nội dung bạn vừa chỉnh.';
           C.showToast(msg, 'success');
         }
       } catch (err) {
@@ -1434,7 +1432,7 @@
       state.lastTrackerMessagesSig = '';
       C.setInlineAlert(
         errorEl,
-        'Vui lòng nhập đúng định dạng Token ID (ví dụ: SS-7K9M-2P4X-8Q3W-5V6R-9N2B).'
+        'Vui lòng nhập đúng định dạng mã hồ sơ (ví dụ: SS-7K9M-2P4X-8Q3W-5V6R-9N2B).'
       );
       emptyEl.hidden = false;
       detailEl.hidden = true;
@@ -1442,7 +1440,7 @@
     }
     if (pin && !/^\d{4,6}$/.test(pin)) {
       if (silent) return false;
-      C.setInlineAlert(errorEl, 'Mã PIN phải gồm 4 đến 6 chữ số.');
+      C.setInlineAlert(errorEl, 'Mã bảo mật phải gồm 4 đến 6 chữ số.');
       return false;
     }
 
@@ -1802,7 +1800,7 @@
         });
         fbDialog?.close();
         clearStudentTrackerSession(
-          'Đã gửi đánh giá ẩn danh! Đoạn chat và mã tra cứu đã được xóa khỏi cổng công khai.'
+          'Đã gửi đánh giá ẩn danh! Đoạn chat và mã hồ sơ đã được xóa khỏi trang tra cứu.'
         );
       } catch (err) {
         C.setInlineAlert(fbErr, err.message);
@@ -1833,7 +1831,7 @@
       if (!state.activeTrackerCode) return;
       C.setInlineAlert(sdelErr, '');
       if (!sdelConfirmCheck?.checked) {
-        C.setInlineAlert(sdelErr, 'Vui lòng đánh dấu xác nhận 2 bước trước khi xóa vĩnh viễn mã tra cứu.');
+        C.setInlineAlert(sdelErr, 'Vui lòng đánh dấu xác nhận trước khi hủy vĩnh viễn mã hồ sơ.');
         return;
       }
       if (sdelSubmitBtn) sdelSubmitBtn.disabled = true;
@@ -1849,7 +1847,7 @@
         });
         sdelDialog?.close();
         clearStudentTrackerSession(
-          'Báo cáo đã được xóa khỏi cổng tra cứu và mã tra cứu đã bị hủy vĩnh viễn.'
+          'Báo cáo đã được xóa khỏi trang tra cứu và mã hồ sơ đã bị hủy vĩnh viễn.'
         );
       } catch (err) {
         C.setInlineAlert(sdelErr, err.message);
@@ -1929,7 +1927,7 @@
           } else if (eventName === 'done' && payload) {
             finalPayload = payload;
           } else if (eventName === 'error' && payload) {
-            streamErrorMsg = payload.error || 'Không thể gửi tin nhắn lúc này.';
+            streamErrorMsg = payload.error || 'Hệ thống đang bận, bạn vui lòng thử lại sau ít giây nhé.';
             streamErrorCode = payload.code || '';
           }
         },
@@ -2022,15 +2020,15 @@
       tab: 'analyzer',
       title: '1. Nhập sự việc & Ảnh bằng chứng',
       description:
-        'Bạn chỉ cần dán đoạn chat/bình luận hoặc tải ảnh chụp màn hình. Máy chủ chạy Local OCR đọc chữ trực tiếp, tuyệt đối không lưu tên thật hay IP.',
+        'Bạn chỉ cần dán đoạn chat/bình luận hoặc tải ảnh chụp màn hình. Hệ thống tự động đọc nội dung ảnh và không thu thập tên thật hay thông tin cá nhân.',
       example: 'Hỗ trợ chọn ảnh từ điện thoại hoặc dán ảnh trực tiếp bằng Ctrl+V trên máy tính.',
     },
     {
       targetId: 'btn-analyze-submit',
       tab: 'analyzer',
-      title: '2. Phân tích 3 Mức & Nhận Token ID',
+      title: '2. Đánh giá 3 mức & Nhận mã hồ sơ',
       description:
-        'Chỉ với 1 nút bấm, hệ thống lập tức sơ cứu tinh thần (0 giây), chấm rủi ro 3 cấp độ (Thấp - Trung bình - Khẩn cấp) và cấp Mã Tra Cứu ẩn danh.',
+        'Chỉ với 1 nút bấm, hệ thống lập tức lắng nghe, đánh giá mức độ khẩn cấp (Thấp - Trung bình - Khẩn cấp) và cấp mã hồ sơ ẩn danh.',
       example: 'Mức 3 (Khẩn cấp) sẽ phát Báo động đỏ trực tiếp tới Tổ Tư vấn để hỗ trợ ngay.',
     },
     {
@@ -2039,16 +2037,16 @@
       tab: 'analyzer',
       title: '3. Tra cứu & Nhắn tin 2 chiều bảo mật',
       description:
-        'Dùng Token ID (SS-XXXX-...) và mã PIN (nếu đặt) để theo dõi tiến độ xử lý, nhận phản hồi từ Thầy/Cô Tổ Tư vấn và trò chuyện cùng Trợ lý AI.',
-      example: 'Nhấn Sao chép, Tải (.TXT) hoặc Tải thẻ QR (.PNG) vì mã chỉ hiện 1 lần duy nhất.',
+        'Dùng mã hồ sơ (SS-XXXX-...) và mã bảo mật (nếu đặt) để theo dõi tiến độ xử lý, nhận phản hồi từ Thầy/Cô Tổ Tư vấn và trò chuyện cùng Trợ lý tâm lý.',
+      example: 'Nhấn Sao chép, Tải file chữ (.TXT) hoặc Tải ảnh mã QR (.PNG) vì mã chỉ hiện 1 lần duy nhất.',
     },
     {
       targetId: 'tab-handbook',
       mobileSelector: '.mobile-bottom-nav [data-tab="handbook"]',
       tab: 'analyzer',
-      title: '4. Trợ lý AI Sơ cứu Tâm lý 24/7',
+      title: '4. Trợ lý Tâm lý 24/7',
       description:
-        'Cần bình tâm ngay trong đêm? Trợ lý AI phản hồi ở 0 giây để trấn an, hướng dẫn thở 4-7-8, cách chặn tài khoản độc hại và lưu chứng cứ.',
+        'Cần bình tâm ngay lúc này? Trợ lý luôn sẵn sàng trấn an, hướng dẫn thở 4-7-8, cách chặn tài khoản xấu và lưu chứng cứ.',
       example: 'Trên điện thoại, bạn có thể dùng thanh menu dưới cùng để gọi nhanh Tổng đài 111.',
     },
   ];
